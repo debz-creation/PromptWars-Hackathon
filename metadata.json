@@ -1,0 +1,6 @@
+{
+  "name": "VayuScope — Urban Air Quality & Atmospheric Health Monitor",
+  "description": "Real-time urban air quality monitoring agent and comparative atmospheric analysis across Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad, and Roorkee control baseline with AI-assisted health recommendations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
