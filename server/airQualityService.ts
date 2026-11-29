@@ -1,5 +1,6 @@
 import type {
   AirQualitySnapshot,
+  DailyHistoryPoint,
   DispersionClass,
   DominantPollutant,
   HourlyPoint,
@@ -305,13 +306,13 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
     `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${latitudes}&longitude=${longitudes}` +
     `&current=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,dust,us_aqi` +
     `&hourly=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone` +
-    `&timezone=Asia%2FKolkata&past_days=1&forecast_days=2`;
+    `&timezone=Asia%2FKolkata&past_days=7&forecast_days=2`;
 
   const weatherUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${latitudes}&longitude=${longitudes}` +
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,surface_pressure,wind_speed_10m,wind_direction_10m` +
     `&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,boundary_layer_height,uv_index` +
-    `&timezone=Asia%2FKolkata&past_days=1&forecast_days=2`;
+    `&timezone=Asia%2FKolkata&past_days=7&forecast_days=2`;
 
   const [airRes, weatherRes] = await Promise.all([
     fetch(airUrl, { signal: AbortSignal.timeout(12000) }),
@@ -398,6 +399,52 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
       forecast24h.push(buildHourlyPoint(i));
     }
 
+    // Aggregate 7 trailing days (up to currentIdx inclusive)
+    const dailyBuckets = new Map<string, HourlyPoint[]>();
+    for (let i = 0; i <= currentIdx && i < hourlyTimes.length; i++) {
+      const pt = buildHourlyPoint(i);
+      const dateStr = pt.time.slice(0, 10);
+      const bucket = dailyBuckets.get(dateStr) ?? [];
+      bucket.push(pt);
+      dailyBuckets.set(dateStr, bucket);
+    }
+    const sortedDates = Array.from(dailyBuckets.keys()).sort().slice(-7);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const currentDateStr = (curAir.time || '').slice(0, 10);
+    const history7d: DailyHistoryPoint[] = sortedDates.map((dateStr) => {
+      const pts = dailyBuckets.get(dateStr) ?? [];
+      const count = Math.max(1, pts.length);
+      const avgAqi = Math.round(pts.reduce((s, p) => s + p.aqi, 0) / count);
+      const maxAqi = Math.max(...pts.map((p) => p.aqi));
+      const minAqi = Math.min(...pts.map((p) => p.aqi));
+      const avgPm25 = round1(pts.reduce((s, p) => s + p.pm25, 0) / count);
+      const maxPm25 = round1(Math.max(...pts.map((p) => p.pm25)));
+      const avgPm10 = round1(pts.reduce((s, p) => s + p.pm10, 0) / count);
+      const avgWindKmh = round1(pts.reduce((s, p) => s + p.windSpeedKmh, 0) / count);
+      const avgBlhM = Math.round(pts.reduce((s, p) => s + p.boundaryLayerHeightM, 0) / count);
+
+      let dayLabel = dateStr.slice(5);
+      const parts = dateStr.split('-');
+      if (parts.length === 3) {
+        const mIdx = Number(parts[1]) - 1;
+        const dayNum = Number(parts[2]);
+        dayLabel = dateStr === currentDateStr ? 'Today' : `${months[mIdx] ?? parts[1]} ${dayNum}`;
+      }
+
+      return {
+        date: dateStr,
+        dayLabel,
+        avgAqi,
+        maxAqi,
+        minAqi,
+        avgPm25,
+        maxPm25,
+        avgPm10,
+        avgWindKmh,
+        avgBlhM,
+      };
+    });
+
     const currentBlh = Math.round(wx.hourly?.boundary_layer_height?.[currentIdx] ?? 500);
     const currentUv = round1(wx.hourly?.uv_index?.[currentIdx] ?? 0);
     const windSpeed = round1(curWx.wind_speed_10m ?? 0);
@@ -432,6 +479,14 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
     };
 
     const earliest = hourly24h[0] ?? buildHourlyPoint(currentIdx);
+    const prevHour =
+      hourly24h.length >= 2
+        ? hourly24h[hourly24h.length - 2]
+        : earliest;
+    const aqiChangePct =
+      prevHour.aqi > 0 ? round1(((current.aqi - prevHour.aqi) / prevHour.aqi) * 100) : 0;
+    const pm25ChangePct =
+      prevHour.pm25 > 0 ? round1(((current.pm25 - prevHour.pm25) / prevHour.pm25) * 100) : 0;
 
     return {
       station,
@@ -442,6 +497,14 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
         pm25: round1(current.pm25 - earliest.pm25),
         pm10: round1(current.pm10 - earliest.pm10),
         tempC: round1(meteorology.temperatureC - earliest.temperatureC),
+      },
+      hourlyTrend: {
+        previousAqi: prevHour.aqi,
+        previousPm25: prevHour.pm25,
+        previousHourLabel: prevHour.hourLabel,
+        aqiChangePct,
+        pm25ChangePct,
+        isDeteriorating: aqiChangePct > 20,
       },
       vsControl: {
         aqiDiff: 0,
@@ -454,6 +517,7 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
       },
       hourly24h,
       forecast24h,
+      history7d,
       whoExceedances: {
         pm25Multiple: round1(pm25 / 15),
         pm10Multiple: round1(pm10 / 45),
@@ -478,25 +542,43 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
     },
   }));
 
-  const anomalies: MonitoringAlert[] = [];
+  const trendAlerts: MonitoringAlert[] = [];
+  const otherAlerts: MonitoringAlert[] = [];
+
   for (const st of stations) {
+    if (st.hourlyTrend.isDeteriorating) {
+      trendAlerts.push({
+        id: `${st.station.id}-trend-deterioration`,
+        stationId: st.station.id,
+        stationName: st.station.name,
+        severity: st.hourlyTrend.aqiChangePct >= 35 ? 'Critical' : 'Warning',
+        category: 'trend',
+        title: `${st.station.name} air quality deteriorated +${st.hourlyTrend.aqiChangePct}% in 1h`,
+        detail: `NAQI rose from ${st.hourlyTrend.previousAqi} (${st.hourlyTrend.previousHourLabel} IST) to ${st.current.aqi}; PM2.5 ${st.hourlyTrend.pm25ChangePct >= 0 ? '+' : ''}${st.hourlyTrend.pm25ChangePct}%.`,
+        metric: `+${st.hourlyTrend.aqiChangePct}% / 1h`,
+        observedAt: st.observedAt,
+      });
+    }
+
     if (st.current.aqi >= 301) {
-      anomalies.push({
+      otherAlerts.push({
         id: `${st.station.id}-naqi-severe`,
         stationId: st.station.id,
         stationName: st.station.name,
         severity: 'Critical',
+        category: 'threshold',
         title: `${st.station.name} reached ${st.current.naqiCategory} NAQI (${st.current.aqi})`,
         detail: `Dominant pollutant ${st.current.dominantPollutant}; PM2.5 is ${st.whoExceedances.pm25Multiple}x WHO 24h guideline.`,
         metric: `NAQI ${st.current.aqi}`,
         observedAt: st.observedAt,
       });
     } else if (st.current.aqi >= 201) {
-      anomalies.push({
+      otherAlerts.push({
         id: `${st.station.id}-naqi-poor`,
         stationId: st.station.id,
         stationName: st.station.name,
         severity: 'Warning',
+        category: 'threshold',
         title: `${st.station.name} air quality in ${st.current.naqiCategory} band`,
         detail: `PM2.5 at ${st.current.pm25} µg/m³ (${st.vsControl.pm25Diff >= 0 ? '+' : ''}${st.vsControl.pm25Diff} µg/m³ vs Roorkee control).`,
         metric: `PM2.5 ${st.current.pm25} µg/m³`,
@@ -505,11 +587,12 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
     }
 
     if (st.meteorology.dispersionClass === 'Stagnant' && !st.station.isControl) {
-      anomalies.push({
+      otherAlerts.push({
         id: `${st.station.id}-inversion`,
         stationId: st.station.id,
         stationName: st.station.name,
         severity: 'Advisory',
+        category: 'inversion',
         title: `Shallow boundary layer inversion in ${st.station.name}`,
         detail: `Mixing height compressed to ${st.meteorology.boundaryLayerHeightM} m with ${st.meteorology.windSpeedKmh} km/h wind, trapping surface particulates.`,
         metric: `BLH ${st.meteorology.boundaryLayerHeightM} m`,
@@ -518,11 +601,12 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
     }
 
     if (!st.station.isControl && st.vsControl.aqiRatio >= 1.5 && st.current.aqi > 100) {
-      anomalies.push({
+      otherAlerts.push({
         id: `${st.station.id}-control-divergence`,
         stationId: st.station.id,
         stationName: st.station.name,
         severity: 'Advisory',
+        category: 'divergence',
         title: `${st.station.name} exceeds Roorkee control by ${st.vsControl.aqiRatio}x`,
         detail: `NAQI differential of +${st.vsControl.aqiDiff} points relative to Roorkee control baseline (${control.current.aqi}).`,
         metric: `+${st.vsControl.aqiDiff} vs Control`,
@@ -531,12 +615,14 @@ export async function getLiveAirQualitySnapshot(forceRefresh = false): Promise<A
     }
   }
 
+  const anomalies: MonitoringAlert[] = [...trendAlerts, ...otherAlerts].slice(0, 12);
+
   const snapshot: AirQualitySnapshot = {
     fetchedAt: new Date().toISOString(),
     source: 'Open-Meteo CAMS / ERA5 Live Atmospheric Telemetry & CPCB NAQI Engine',
     controlStationId: 'roorkee',
     stations,
-    anomalies: anomalies.slice(0, 8),
+    anomalies,
   };
 
   cachedSnapshot = snapshot;

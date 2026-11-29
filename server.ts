@@ -4,7 +4,12 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getLiveAirQualitySnapshot, STATIONS } from './server/airQualityService.ts';
-import { chatWithAtmosphericAssistant, generateHealthAdvisory } from './server/geminiAssistant.ts';
+import {
+  chatWithAtmosphericAssistant,
+  GeminiServiceError,
+  generateHealthAdvisory,
+  getCachedHealthAdvisory,
+} from './server/geminiAssistant.ts';
 import type { AssistantChatMessage, HealthProfileId, StationId } from './src/types/airQuality.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -39,10 +44,10 @@ async function createServer() {
     }
   });
 
-  app.post('/api/assistant/advisory', async (req, res) => {
+  app.get('/api/assistant/advisory', async (req, res) => {
     try {
-      const stationId = req.body?.stationId as StationId;
-      const profileId = req.body?.profileId as HealthProfileId;
+      const stationId = req.query.stationId as StationId;
+      const profileId = req.query.profileId as HealthProfileId;
 
       if (!VALID_STATIONS.has(stationId)) {
         res.status(400).json({ error: 'Invalid stationId requested.' });
@@ -54,9 +59,45 @@ async function createServer() {
       }
 
       const snapshot = await getLiveAirQualitySnapshot(false);
-      const advisory = await generateHealthAdvisory(snapshot, stationId, profileId);
+      const target = snapshot.stations.find((s) => s.station.id === stationId);
+      const cached = target ? getCachedHealthAdvisory(stationId, profileId, target.observedAt) : null;
+
+      res.json({ cached: Boolean(cached), advisory: cached });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to inspect advisory cache.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/assistant/advisory', async (req, res) => {
+    try {
+      const stationId = req.body?.stationId as StationId;
+      const profileId = req.body?.profileId as HealthProfileId;
+      const forceRefresh = Boolean(req.body?.force);
+
+      if (!VALID_STATIONS.has(stationId)) {
+        res.status(400).json({ error: 'Invalid stationId requested.' });
+        return;
+      }
+      if (!VALID_PROFILES.has(profileId)) {
+        res.status(400).json({ error: 'Invalid profileId requested.' });
+        return;
+      }
+
+      const snapshot = await getLiveAirQualitySnapshot(false);
+      const advisory = await generateHealthAdvisory(snapshot, stationId, profileId, forceRefresh);
       res.json(advisory);
     } catch (error) {
+      if (error instanceof GeminiServiceError) {
+        if (error.statusCode >= 500 && error.statusCode !== 503) {
+          console.error('[api/assistant/advisory]', error.message);
+        }
+        res.status(error.statusCode).json({
+          error: error.message,
+          isQuotaError: error.isQuotaError,
+        });
+        return;
+      }
       const message = error instanceof Error ? error.message : 'Failed to generate AI health advisory.';
       console.error('[api/assistant/advisory]', message);
       res.status(500).json({ error: message });
@@ -86,6 +127,16 @@ async function createServer() {
       const reply = await chatWithAtmosphericAssistant(snapshot, stationId, profileId, messages);
       res.json({ reply, timestamp: new Date().toISOString() });
     } catch (error) {
+      if (error instanceof GeminiServiceError) {
+        if (error.statusCode >= 500 && error.statusCode !== 503) {
+          console.error('[api/assistant/chat]', error.message);
+        }
+        res.status(error.statusCode).json({
+          error: error.message,
+          isQuotaError: error.isQuotaError,
+        });
+        return;
+      }
       const message = error instanceof Error ? error.message : 'Failed to reach atmospheric AI assistant.';
       console.error('[api/assistant/chat]', message);
       res.status(500).json({ error: message });

@@ -99,6 +99,28 @@ export interface WhoExceedances {
   no2Multiple: number;  // vs 25 ug/m3 (WHO 24h)
 }
 
+export interface HourlyTrendAnalysis {
+  previousAqi: number;
+  previousPm25: number;
+  previousHourLabel: string;
+  aqiChangePct: number;
+  pm25ChangePct: number;
+  isDeteriorating: boolean; // true when NAQI deteriorated > 20% vs previous hour
+}
+
+export interface DailyHistoryPoint {
+  date: string;
+  dayLabel: string;
+  avgAqi: number;
+  maxAqi: number;
+  minAqi: number;
+  avgPm25: number;
+  maxPm25: number;
+  avgPm10: number;
+  avgWindKmh: number;
+  avgBlhM: number;
+}
+
 export interface StationTelemetry {
   station: StationMeta;
   current: PollutantReadings;
@@ -109,9 +131,11 @@ export interface StationTelemetry {
     pm10: number;
     tempC: number;
   };
+  hourlyTrend: HourlyTrendAnalysis;
   vsControl: StationComparisonDelta;
   hourly24h: HourlyPoint[];
   forecast24h: HourlyPoint[];
+  history7d: DailyHistoryPoint[];
   whoExceedances: WhoExceedances;
   observedAt: string;
 }
@@ -121,6 +145,7 @@ export interface MonitoringAlert {
   stationId: StationId;
   stationName: string;
   severity: 'Advisory' | 'Warning' | 'Critical';
+  category?: 'threshold' | 'inversion' | 'divergence' | 'trend';
   title: string;
   detail: string;
   metric: string;

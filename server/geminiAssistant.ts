@@ -8,10 +8,26 @@ import type {
   StationTelemetry,
 } from '../src/types/airQuality.ts';
 
+export class GeminiServiceError extends Error {
+  statusCode: number;
+  isQuotaError: boolean;
+
+  constructor(message: string, statusCode = 500, isQuotaError = false) {
+    super(message);
+    this.name = 'GeminiServiceError';
+    this.statusCode = statusCode;
+    this.isQuotaError = isQuotaError;
+  }
+}
+
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+    throw new GeminiServiceError(
+      'GEMINI_API_KEY is not configured. Please add an API key in Settings > Secrets.',
+      400,
+      false
+    );
   }
   return new GoogleGenAI({
     apiKey,
@@ -31,8 +47,152 @@ export const HEALTH_PROFILE_LABELS: Record<HealthProfileId, string> = {
   outdoor_athlete: 'Endurance Runner / Outdoor Athlete',
 };
 
+const ADVISORY_CACHE_TTL_MS = 30 * 60 * 1000;
+const advisoryCache = new Map<string, { advisory: HealthAdvisoryResponse; expiresAt: number }>();
+const inFlightAdvisories = new Map<string, Promise<HealthAdvisoryResponse>>();
+
+function buildCacheKey(stationId: StationId, profileId: HealthProfileId, observedAt: string): string {
+  return `${stationId}:${profileId}:${observedAt}`;
+}
+
+export function getCachedHealthAdvisory(
+  stationId: StationId,
+  profileId: HealthProfileId,
+  observedAt: string
+): HealthAdvisoryResponse | null {
+  const key = buildCacheKey(stationId, profileId, observedAt);
+  const entry = advisoryCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    advisoryCache.delete(key);
+    return null;
+  }
+  return entry.advisory;
+}
+
+function parseGeminiError(error: unknown): GeminiServiceError {
+  if (error instanceof GeminiServiceError) {
+    return error;
+  }
+  const rawMessage = error instanceof Error ? error.message : String(error);
+
+  // Extract structured message/code if SDK threw a JSON string
+  let extractedCode: number | undefined;
+  let extractedMsg = rawMessage;
+  try {
+    const parsed = JSON.parse(rawMessage) as { error?: { code?: number; message?: string; status?: string } };
+    if (parsed?.error) {
+      extractedCode = parsed.error.code;
+      extractedMsg = parsed.error.message || rawMessage;
+    }
+  } catch {
+    // Non-JSON error message
+  }
+
+  const upper = rawMessage.toUpperCase();
+
+  if (
+    extractedCode === 429 ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('"CODE":429')
+  ) {
+    return new GeminiServiceError(
+      'Gemini API quota reached for the current free-tier key. Select a billing-enabled API key in Settings > Secrets to increase your daily quota, or retry after quota resets.',
+      429,
+      true
+    );
+  }
+  if (
+    extractedCode === 503 ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('HIGH DEMAND') ||
+    upper.includes('"CODE":503')
+  ) {
+    return new GeminiServiceError(
+      'The Gemini atmospheric assistant is experiencing temporary high demand. Please retry in a few seconds.',
+      503,
+      false
+    );
+  }
+  if (
+    extractedCode === 403 ||
+    extractedCode === 400 ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('API_KEY_INVALID')
+  ) {
+    return new GeminiServiceError(
+      'Gemini API key is invalid or unauthorized. Please verify your key in Settings > Secrets.',
+      403,
+      false
+    );
+  }
+  if (extractedCode === 404 || upper.includes('NOT_FOUND')) {
+    return new GeminiServiceError(
+      'Requested Gemini model is unavailable. Please verify model configuration.',
+      404,
+      false
+    );
+  }
+
+  return new GeminiServiceError(
+    extractedMsg.length > 220
+      ? 'Atmospheric AI request failed due to an upstream service error.'
+      : extractedMsg,
+    500,
+    false
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runWithTransientRetry<T>(
+  fn: () => Promise<T>,
+  retries = 1
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    const parsed = parseGeminiError(err);
+    if (parsed.statusCode === 503 && retries > 0) {
+      await sleep(900);
+      return runWithTransientRetry(fn, retries - 1);
+    }
+    throw parsed;
+  }
+}
+
+async function generateWithFallback<T>(
+  runner: (model: string, thinkingLevel?: ThinkingLevel) => Promise<T>
+): Promise<T> {
+  try {
+    return await runWithTransientRetry(() => runner('gemini-4-hydrogen', ThinkingLevel.LOW), 1);
+  } catch (primaryErr) {
+    const parsed = parseGeminiError(primaryErr);
+    if (parsed.isQuotaError || parsed.statusCode === 503) {
+      try {
+        return await runWithTransientRetry(() => runner('gemini-3.1-flash-lite', undefined), 1);
+      } catch (fallbackErr) {
+        const fallbackParsed = parseGeminiError(fallbackErr);
+        // Preserve quota guidance if primary was 429 and fallback was 429
+        if (parsed.isQuotaError && fallbackParsed.isQuotaError) {
+          throw parsed;
+        }
+        throw fallbackParsed;
+      }
+    }
+    throw parsed;
+  }
+}
+
 function summarizeStationForPrompt(st: StationTelemetry): string {
-  const next12 = st.forecast24h.slice(0, 12).map((h) => `${h.hourLabel}: NAQI ${h.aqi}, PM2.5 ${h.pm25}, BLH ${h.boundaryLayerHeightM}m, Wind ${h.windSpeedKmh}km/h`);
+  const next12 = st.forecast24h
+    .slice(0, 12)
+    .map(
+      (h) =>
+        `${h.hourLabel}: NAQI ${h.aqi}, PM2.5 ${h.pm25}, BLH ${h.boundaryLayerHeightM}m, Wind ${h.windSpeedKmh}km/h`
+    );
   return [
     `Station: ${st.station.name} (${st.station.zoneLabel}, ${st.station.region})${st.station.isControl ? ' [CONTROL BASELINE]' : ''}`,
     `Current NAQI: ${st.current.aqi} (${st.current.naqiCategory}) | Dominant Pollutant: ${st.current.dominantPollutant}`,
@@ -49,14 +209,31 @@ function summarizeStationForPrompt(st: StationTelemetry): string {
 export async function generateHealthAdvisory(
   snapshot: AirQualitySnapshot,
   stationId: StationId,
-  profileId: HealthProfileId
+  profileId: HealthProfileId,
+  forceRefresh = false
 ): Promise<HealthAdvisoryResponse> {
-  const ai = getClient();
   const target = snapshot.stations.find((s) => s.station.id === stationId) ?? snapshot.stations[0];
-  const control = snapshot.stations.find((s) => s.station.id === snapshot.controlStationId) ?? snapshot.stations[snapshot.stations.length - 1];
+  const control =
+    snapshot.stations.find((s) => s.station.id === snapshot.controlStationId) ??
+    snapshot.stations[snapshot.stations.length - 1];
   const profileLabel = HEALTH_PROFILE_LABELS[profileId] ?? HEALTH_PROFILE_LABELS.general;
+  const cacheKey = buildCacheKey(target.station.id, profileId, target.observedAt);
 
-  const prompt = `
+  if (!forceRefresh) {
+    const cached = getCachedHealthAdvisory(target.station.id, profileId, target.observedAt);
+    if (cached) {
+      return cached;
+    }
+    const existingFlight = inFlightAdvisories.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+  }
+
+  const execution = (async (): Promise<HealthAdvisoryResponse> => {
+    const ai = getClient();
+
+    const prompt = `
 Analyze the live atmospheric telemetry below and generate a personalized, evidence-based daily health & exposure advisory.
 
 TARGET HEALTH PROFILE: ${profileLabel}
@@ -78,97 +255,118 @@ Requirements:
 - Provide 4 specific, concrete action items.
 `;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are VayuScope Atmospheric Health AI, a clinical environmental health and atmospheric dispersion specialist for Indian metro airsheds (Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad) benchmarked against the Roorkee control station. Provide precise, non-alarmist, science-backed guidance citing actual telemetry values.',
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          riskLevel: {
-            type: Type.STRING,
-            description: 'One of: Low, Moderate, Elevated, High, Critical',
-          },
-          summary: {
-            type: Type.STRING,
-            description: '2-sentence personalized health exposure summary for this profile and city.',
-          },
-          atmosphericDiagnosis: {
-            type: Type.STRING,
-            description: 'Concise diagnosis of how wind, humidity, temperature, and boundary layer height are driving pollutant accumulation or dispersion today.',
-          },
-          bestOutdoorWindow: {
-            type: Type.STRING,
-            description: 'Specific clock-hour window from the next 12-24h forecast with lowest exposure or explicit advise to avoid outdoor exertion.',
-          },
-          maskAndFiltration: {
-            type: Type.STRING,
-            description: 'Specific respiratory protection guidance (e.g., N95/FFP2 fit, surgical vs unmasked) calibrated to current PM2.5/PM10 and profile.',
-          },
-          indoorVentilation: {
-            type: Type.STRING,
-            description: 'When to open windows for cross-ventilation vs seal and run HEPA filtration based on diurnal BLH shifts.',
-          },
-          controlComparisonNote: {
-            type: Type.STRING,
-            description: 'Quantitative comparison between the target station and Roorkee control baseline.',
-          },
-          actionItems: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Exactly 4 concise, actionable daily health steps.',
+    const response = await generateWithFallback((model, thinkingLevel) =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are VayuScope Atmospheric Health AI, a clinical environmental health and atmospheric dispersion specialist for Indian metro airsheds (Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad) benchmarked against the Roorkee control station. Provide precise, non-alarmist, science-backed guidance citing actual telemetry values.',
+          ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              riskLevel: {
+                type: Type.STRING,
+                description: 'One of: Low, Moderate, Elevated, High, Critical',
+              },
+              summary: {
+                type: Type.STRING,
+                description: '2-sentence personalized health exposure summary for this profile and city.',
+              },
+              atmosphericDiagnosis: {
+                type: Type.STRING,
+                description:
+                  'Concise diagnosis of how wind, humidity, temperature, and boundary layer height are driving pollutant accumulation or dispersion today.',
+              },
+              bestOutdoorWindow: {
+                type: Type.STRING,
+                description:
+                  'Specific clock-hour window from the next 12-24h forecast with lowest exposure or explicit advise to avoid outdoor exertion.',
+              },
+              maskAndFiltration: {
+                type: Type.STRING,
+                description:
+                  'Specific respiratory protection guidance (e.g., N95/FFP2 fit, surgical vs unmasked) calibrated to current PM2.5/PM10 and profile.',
+              },
+              indoorVentilation: {
+                type: Type.STRING,
+                description:
+                  'When to open windows for cross-ventilation vs seal and run HEPA filtration based on diurnal BLH shifts.',
+              },
+              controlComparisonNote: {
+                type: Type.STRING,
+                description: 'Quantitative comparison between the target station and Roorkee control baseline.',
+              },
+              actionItems: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Exactly 4 concise, actionable daily health steps.',
+              },
+            },
+            required: [
+              'riskLevel',
+              'summary',
+              'atmosphericDiagnosis',
+              'bestOutdoorWindow',
+              'maskAndFiltration',
+              'indoorVentilation',
+              'controlComparisonNote',
+              'actionItems',
+            ],
           },
         },
-        required: [
-          'riskLevel',
-          'summary',
-          'atmosphericDiagnosis',
-          'bestOutdoorWindow',
-          'maskAndFiltration',
-          'indoorVentilation',
-          'controlComparisonNote',
-          'actionItems',
-        ],
-      },
-    },
-  });
+      })
+    );
 
-  const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as {
-    riskLevel?: string;
-    summary?: string;
-    atmosphericDiagnosis?: string;
-    bestOutdoorWindow?: string;
-    maskAndFiltration?: string;
-    indoorVentilation?: string;
-    controlComparisonNote?: string;
-    actionItems?: string[];
-  };
+    const rawText = (response.text ?? '{}').trim();
+    const parsed = JSON.parse(rawText) as {
+      riskLevel?: string;
+      summary?: string;
+      atmosphericDiagnosis?: string;
+      bestOutdoorWindow?: string;
+      maskAndFiltration?: string;
+      indoorVentilation?: string;
+      controlComparisonNote?: string;
+      actionItems?: string[];
+    };
 
-  const validRiskLevels = new Set(['Low', 'Moderate', 'Elevated', 'High', 'Critical']);
-  const riskLevel = (validRiskLevels.has(parsed.riskLevel ?? '')
-    ? parsed.riskLevel
-    : 'Moderate') as HealthAdvisoryResponse['riskLevel'];
+    const validRiskLevels = new Set(['Low', 'Moderate', 'Elevated', 'High', 'Critical']);
+    const riskLevel = (validRiskLevels.has(parsed.riskLevel ?? '')
+      ? parsed.riskLevel
+      : 'Moderate') as HealthAdvisoryResponse['riskLevel'];
 
-  return {
-    stationId: target.station.id,
-    stationName: target.station.name,
-    profileId,
-    profileLabel,
-    generatedAt: new Date().toISOString(),
-    riskLevel,
-    summary: parsed.summary ?? 'Telemetry analyzed.',
-    atmosphericDiagnosis: parsed.atmosphericDiagnosis ?? '',
-    bestOutdoorWindow: parsed.bestOutdoorWindow ?? '',
-    maskAndFiltration: parsed.maskAndFiltration ?? '',
-    indoorVentilation: parsed.indoorVentilation ?? '',
-    controlComparisonNote: parsed.controlComparisonNote ?? '',
-    actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
-  };
+    const result: HealthAdvisoryResponse = {
+      stationId: target.station.id,
+      stationName: target.station.name,
+      profileId,
+      profileLabel,
+      generatedAt: new Date().toISOString(),
+      riskLevel,
+      summary: parsed.summary ?? 'Telemetry analyzed.',
+      atmosphericDiagnosis: parsed.atmosphericDiagnosis ?? '',
+      bestOutdoorWindow: parsed.bestOutdoorWindow ?? '',
+      maskAndFiltration: parsed.maskAndFiltration ?? '',
+      indoorVentilation: parsed.indoorVentilation ?? '',
+      controlComparisonNote: parsed.controlComparisonNote ?? '',
+      actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
+    };
+
+    advisoryCache.set(cacheKey, {
+      advisory: result,
+      expiresAt: Date.now() + ADVISORY_CACHE_TTL_MS,
+    });
+
+    return result;
+  })();
+
+  inFlightAdvisories.set(cacheKey, execution);
+  try {
+    return await execution;
+  } finally {
+    inFlightAdvisories.delete(cacheKey);
+  }
 }
 
 export async function chatWithAtmosphericAssistant(
@@ -179,7 +377,9 @@ export async function chatWithAtmosphericAssistant(
 ): Promise<string> {
   const ai = getClient();
   const target = snapshot.stations.find((s) => s.station.id === stationId) ?? snapshot.stations[0];
-  const control = snapshot.stations.find((s) => s.station.id === snapshot.controlStationId) ?? snapshot.stations[snapshot.stations.length - 1];
+  const control =
+    snapshot.stations.find((s) => s.station.id === snapshot.controlStationId) ??
+    snapshot.stations[snapshot.stations.length - 1];
   const profileLabel = HEALTH_PROFILE_LABELS[profileId] ?? HEALTH_PROFILE_LABELS.general;
 
   const liveContext = [
@@ -200,15 +400,17 @@ export async function chatWithAtmosphericAssistant(
     .map((m) => `${m.role === 'user' ? 'USER' : 'ASSISTANT'}: ${m.content}`)
     .join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `LIVE TELEMETRY CONTEXT:\n${liveContext}\n\nCONVERSATION:\n${conversationTranscript}\n\nRespond clearly to the user's latest message using exact numbers from the live telemetry context.`,
-    config: {
-      systemInstruction:
-        'You are VayuScope Atmospheric Health Assistant. Answer questions about air quality in Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad, and the Roorkee control area, atmospheric dispersion (wind, humidity, boundary layer height), and personalized health actions. Cite specific live measurements and keep responses concise, structured, and easy to act on (no markdown hype, plain crisp prose or short bullet points).',
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-    },
-  });
+  const response = await generateWithFallback((model, thinkingLevel) =>
+    ai.models.generateContent({
+      model,
+      contents: `LIVE TELEMETRY CONTEXT:\n${liveContext}\n\nCONVERSATION:\n${conversationTranscript}\n\nRespond clearly to the user's latest message using exact numbers from the live telemetry context.`,
+      config: {
+        systemInstruction:
+          'You are VayuScope Atmospheric Health Assistant. Answer questions about air quality in Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad, and the Roorkee control area, atmospheric dispersion (wind, humidity, boundary layer height), and personalized health actions. Cite specific live measurements and keep responses concise, structured, and easy to act on (no markdown hype, plain crisp prose or short bullet points).',
+        ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+      },
+    })
+  );
 
   return (response.text ?? 'Unable to generate atmospheric guidance at this moment.').trim();
 }

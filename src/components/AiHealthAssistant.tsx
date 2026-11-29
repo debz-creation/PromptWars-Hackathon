@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Send } from 'lucide-react';
 import type {
   AssistantChatMessage,
@@ -33,36 +33,82 @@ export const AiHealthAssistant: React.FC<AiHealthAssistantProps> = ({
   const [advisoryLoading, setAdvisoryLoading] = useState(false);
   const [advisoryError, setAdvisoryError] = useState<string | null>(null);
 
+  const localAdvisoryCacheRef = useRef<Map<string, HealthAdvisoryResponse>>(new Map());
+
   const [messages, setMessages] = useState<AssistantChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
 
-  const fetchAdvisory = async (targetStationId = station.station.id, targetProfileId = profileId) => {
-    setAdvisoryLoading(true);
-    setAdvisoryError(null);
-    try {
-      const res = await fetch('/api/assistant/advisory', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ stationId: targetStationId, profileId: targetProfileId }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to generate personalized advisory.');
+  const cacheKey = `${station.station.id}:${profileId}:${station.observedAt}`;
+  const activeProfile = HEALTH_PROFILES.find((p) => p.id === profileId) ?? HEALTH_PROFILES[0];
+
+  const generateAdvisory = useCallback(
+    async (force = false) => {
+      setAdvisoryLoading(true);
+      setAdvisoryError(null);
+      try {
+        const res = await fetch('/api/assistant/advisory', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stationId: station.station.id,
+            profileId,
+            force,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to generate personalized advisory.');
+        }
+        const parsed = data as HealthAdvisoryResponse;
+        localAdvisoryCacheRef.current.set(cacheKey, parsed);
+        setAdvisory(parsed);
+      } catch (err) {
+        setAdvisoryError(err instanceof Error ? err.message : 'Unable to reach Gemini Health Assistant.');
+      } finally {
+        setAdvisoryLoading(false);
       }
-      setAdvisory(data as HealthAdvisoryResponse);
-    } catch (err) {
-      setAdvisoryError(err instanceof Error ? err.message : 'Unable to reach Gemini Health Assistant.');
-    } finally {
-      setAdvisoryLoading(false);
-    }
-  };
+    },
+    [station.station.id, profileId, cacheKey]
+  );
 
   useEffect(() => {
-    void fetchAdvisory(station.station.id, profileId);
-  }, [station.station.id, profileId]);
+    setAdvisoryError(null);
+    const localHit = localAdvisoryCacheRef.current.get(cacheKey);
+    if (localHit) {
+      setAdvisory(localHit);
+      return;
+    }
+
+    setAdvisory(null);
+    let cancelled = false;
+
+    const checkServerCache = async () => {
+      try {
+        const res = await fetch(
+          `/api/assistant/advisory?stationId=${encodeURIComponent(station.station.id)}&profileId=${encodeURIComponent(profileId)}`
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          cached?: boolean;
+          advisory?: HealthAdvisoryResponse | null;
+        };
+        if (!cancelled && data.cached && data.advisory) {
+          localAdvisoryCacheRef.current.set(cacheKey, data.advisory);
+          setAdvisory(data.advisory);
+        }
+      } catch {
+        // Ignore silent cache probe errors
+      }
+    };
+
+    void checkServerCache();
+    return () => {
+      cancelled = true;
+    };
+  }, [station.station.id, profileId, cacheKey]);
 
   useEffect(() => {
     if (chatScrollRef.current) {
@@ -137,12 +183,18 @@ export const AiHealthAssistant: React.FC<AiHealthAssistantProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => void fetchAdvisory(station.station.id, profileId)}
+              onClick={() => void generateAdvisory(Boolean(advisory))}
               disabled={advisoryLoading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${advisoryLoading ? 'animate-spin' : ''}`} />
-              <span>{advisoryLoading ? 'Analyzing...' : 'Refresh Advisory'}</span>
+              <span>
+                {advisoryLoading
+                  ? 'Analyzing...'
+                  : advisory
+                    ? 'Refresh Advisory'
+                    : 'Generate Advisory'}
+              </span>
             </button>
           </div>
 
@@ -184,7 +236,16 @@ export const AiHealthAssistant: React.FC<AiHealthAssistantProps> = ({
               <p className="text-sm font-medium text-rose-800 dark:text-rose-300">
                 Unable to load AI health advisory
               </p>
-              <p className="text-xs text-rose-700 dark:text-rose-400 mt-1">{advisoryError}</p>
+              <p className="text-xs text-rose-700 dark:text-rose-400 mt-1 leading-relaxed">
+                {advisoryError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void generateAdvisory(false)}
+                className="mt-3 px-3 py-1.5 text-xs font-medium bg-rose-700 hover:bg-rose-800 text-white rounded-md transition-colors"
+              >
+                Retry Advisory
+              </button>
             </div>
           ) : advisory ? (
             <div className={`pt-4 space-y-5 transition-opacity ${advisoryLoading ? 'opacity-60' : 'opacity-100'}`}>
@@ -264,7 +325,23 @@ export const AiHealthAssistant: React.FC<AiHealthAssistantProps> = ({
                 </div>
               )}
             </div>
-          ) : null}
+          ) : (
+            <div className="py-10 text-center max-w-md mx-auto">
+              <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                Ready to generate guidance for {station.station.name}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
+                Profile selected: {activeProfile.label}. Generate a personalized daily exposure report grounded in live NAQI ({station.current.aqi}), boundary layer dispersion ({station.meteorology.boundaryLayerHeightM} m), and 24-hour forecast shifts.
+              </p>
+              <button
+                type="button"
+                onClick={() => void generateAdvisory(false)}
+                className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-sky-600 hover:bg-sky-700 text-white rounded-lg transition-colors"
+              >
+                Generate AI Health Advisory
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Download, Moon, RefreshCw, Sun } from 'lucide-react';
 import { AiHealthAssistant } from './components/AiHealthAssistant.tsx';
+import { AirshedSpatialView } from './components/AirshedSpatialView.tsx';
 import { DiurnalChart } from './components/DiurnalChart.tsx';
+import { HistoricalTrendChart } from './components/HistoricalTrendChart.tsx';
 import { PollutantRadarChart } from './components/PollutantRadarChart.tsx';
 import { StationMatrixTable } from './components/StationMatrixTable.tsx';
 import type { AirQualitySnapshot, HealthProfileId, StationId } from './types/airQuality.ts';
@@ -89,7 +91,7 @@ export default function App() {
             VayuScope
           </a>
 
-          {/* Zone 2: 4 concise single-line nav links */}
+          {/* Zone 2: 5 concise single-line nav links */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
             <a
               href="#overview"
@@ -98,16 +100,22 @@ export default function App() {
               Overview
             </a>
             <a
+              href="#spatial-airshed"
+              className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Spatial Map
+            </a>
+            <a
               href="#control-analysis"
               className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Control Analysis
             </a>
             <a
-              href="#city-matrix"
+              href="#historical-7d"
               className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              City Matrix
+              7-Day Trends
             </a>
             <a
               href="#health-ai"
@@ -411,7 +419,59 @@ export default function App() {
                     </span>
                   </div>
 
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[300px] overflow-y-auto">
+                  {/* Trend Analysis 1-Hour Deterioration Indicator */}
+                  {(() => {
+                    const deterioratingStations = stations.filter(
+                      (st) => st.hourlyTrend?.isDeteriorating
+                    );
+                    const activeTrend = activeStation.hourlyTrend;
+                    const hasSurge = deterioratingStations.length > 0;
+
+                    return (
+                      <div
+                        className={`mt-3 p-3 rounded-lg border ${
+                          hasSurge
+                            ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/70'
+                            : 'bg-slate-50 dark:bg-slate-950/50 border-slate-200 dark:border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-xs font-semibold ${
+                              hasSurge
+                                ? 'text-rose-700 dark:text-rose-400'
+                                : 'text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
+                            Trend Analysis · {hasSurge ? '▲ >20% 1h Deterioration' : '● Stable 1h Rate'}
+                          </span>
+                          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            {activeStation.station.name}: {formatSigned(activeTrend?.aqiChangePct ?? 0, '%')} / 1h
+                          </span>
+                        </div>
+                        {hasSurge ? (
+                          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                            {deterioratingStations.map((st) => (
+                              <button
+                                key={st.station.id}
+                                type="button"
+                                onClick={() => setSelectedStationId(st.station.id)}
+                                className="font-mono text-rose-700 dark:text-rose-300 hover:underline text-left"
+                              >
+                                {st.station.name} (+{st.hourlyTrend.aqiChangePct}% vs {st.hourlyTrend.previousHourLabel})
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                            No station deteriorated &gt;20% vs previous hour ({activeTrend?.previousHourLabel ?? '1h ago'} NAQI {activeTrend?.previousAqi ?? activeStation.current.aqi}).
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[260px] overflow-y-auto mt-2">
                     {snapshot && snapshot.anomalies.length > 0 ? (
                       snapshot.anomalies.map((alert) => {
                         const sevClass =
@@ -431,6 +491,7 @@ export default function App() {
                             <div className="flex items-center justify-between gap-2 text-xs">
                               <span className={`font-semibold ${sevClass}`}>
                                 {alert.severity === 'Critical' ? '✖' : '▲'} {alert.severity} · {alert.stationName}
+                                {alert.category === 'trend' ? ' · Trend Analysis' : ''}
                               </span>
                               <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
                                 {alert.metric}
@@ -446,7 +507,7 @@ export default function App() {
                         );
                       })
                     ) : (
-                      <div className="py-10 text-center">
+                      <div className="py-8 text-center">
                         <p className="text-sm font-medium text-emerald-700 dark:text-emerald-400">
                           ● All Monitored Airsheds Nominal
                         </p>
@@ -465,7 +526,17 @@ export default function App() {
               </div>
             </section>
 
-            {/* Section 2: Comparative Diurnal & 6-Pollutant Radar Analysis */}
+            {/* Section 2: Spatial Airshed & Wind Dispersion Vector Map */}
+            <section id="spatial-airshed">
+              <AirshedSpatialView
+                stations={stations}
+                selectedStationId={selectedStationId}
+                controlStation={controlStation}
+                onSelectStation={setSelectedStationId}
+              />
+            </section>
+
+            {/* Section 3: Comparative Diurnal & 6-Pollutant Radar Analysis */}
             <section id="control-analysis" className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
               <div className="lg:col-span-7">
                 <DiurnalChart station={activeStation} control={controlStation} />
@@ -475,7 +546,16 @@ export default function App() {
               </div>
             </section>
 
-            {/* Section 3: 5-City Comparative Matrix */}
+            {/* Section 3: 7-Day Historical Comparative Trend */}
+            <section id="historical-7d">
+              <HistoricalTrendChart
+                stations={stations}
+                selectedStationId={selectedStationId}
+                controlStationId={controlStation.station.id}
+              />
+            </section>
+
+            {/* Section 4: 7-City Comparative Matrix */}
             <section id="city-matrix">
               <StationMatrixTable
                 stations={stations}
