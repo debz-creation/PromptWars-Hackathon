@@ -1,8 +1,18 @@
 import React, { useMemo, useState } from 'react';
+import { geoContains, geoGraticule, geoMercator, geoPath } from 'd3-geo';
+import * as topojson from 'topojson-client';
+import type { FeatureCollection, Geometry } from 'geojson';
+import type { GeometryCollection, MultiPolygon, Polygon, Topology } from 'topojson-specification';
+import indiaTopoData from '../data/india-states.topo.json';
 import type { StationId, StationTelemetry } from '../types/airQuality.ts';
 import { formatSigned, getNaqiVisual } from '../utils/naqi.ts';
 
 type PlumeMetric = 'aqi' | 'pm25';
+
+interface StateProperties {
+  st_nm: string;
+  st_code?: string;
+}
 
 interface AirshedSpatialViewProps {
   stations: StationTelemetry[];
@@ -10,47 +20,6 @@ interface AirshedSpatialViewProps {
   controlStation: StationTelemetry;
   onSelectStation: (id: StationId) => void;
 }
-
-// Simplified geographic outline of mainland India (lon, lat)
-const INDIA_OUTLINE_COORDS: [number, number][] = [
-  [74.7, 34.1],
-  [77.5, 34.4],
-  [79.1, 31.8],
-  [80.8, 30.2],
-  [81.1, 28.5],
-  [84.5, 27.4],
-  [88.1, 27.1],
-  [89.8, 26.7],
-  [92.1, 27.6],
-  [95.2, 28.0],
-  [93.6, 24.5],
-  [92.6, 22.2],
-  [89.2, 21.8],
-  [87.4, 21.5],
-  [85.2, 19.6],
-  [83.1, 17.6],
-  [80.8, 15.8],
-  [80.3, 13.1],
-  [79.8, 10.3],
-  [77.5, 8.1],
-  [76.2, 9.9],
-  [74.8, 12.9],
-  [73.7, 15.5],
-  [72.8, 19.1],
-  [72.6, 21.6],
-  [70.2, 20.8],
-  [68.6, 23.6],
-  [70.9, 24.6],
-  [70.3, 27.1],
-  [73.8, 30.1],
-  [74.7, 32.3],
-  [74.7, 34.1],
-];
-
-const LAT_MIN = 7.0;
-const LAT_MAX = 35.5;
-const LON_MIN = 67.5;
-const LON_MAX = 96.0;
 
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180;
@@ -83,38 +52,98 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
   const [plumeMetric, setPlumeMetric] = useState<PlumeMetric>('aqi');
   const [showWindVectors, setShowWindVectors] = useState(true);
   const [showControlLinks, setShowControlLinks] = useState(true);
+  const [showStateBorders, setShowStateBorders] = useState(true);
   const [hoveredId, setHoveredId] = useState<StationId | null>(null);
+  const [hoveredState, setHoveredState] = useState<string | null>(null);
 
-  const width = 620;
-  const height = 430;
-  const pad = { top: 20, right: 24, bottom: 28, left: 38 };
-  const plotW = width - pad.left - pad.right;
-  const plotH = height - pad.top - pad.bottom;
+  const width = 560;
+  const height = 600;
 
-  const project = (lat: number, lon: number) => {
-    const x = pad.left + ((lon - LON_MIN) / (LON_MAX - LON_MIN)) * plotW;
-    const y = pad.top + ((LAT_MAX - lat) / (LAT_MAX - LAT_MIN)) * plotH;
-    return { x, y };
-  };
+  const {
+    projection,
+    stateFeatures,
+    statePaths,
+    countryOutlinePath,
+    graticulePath,
+    latLabels,
+    lonLabels,
+  } = useMemo(() => {
+    const topology = indiaTopoData as unknown as Topology<{
+      states: GeometryCollection<StateProperties>;
+    }>;
 
-  const indiaPath = useMemo(() => {
-    return (
-      INDIA_OUTLINE_COORDS.map(([lon, lat], idx) => {
-        const { x, y } = project(lat, lon);
-        return `${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
-      }).join(' ') + ' Z'
+    const statesFc = topojson.feature(
+      topology,
+      topology.objects.states
+    ) as FeatureCollection<Geometry, StateProperties>;
+
+    const stateGeometries = topology.objects.states.geometries.filter(
+      (g): g is Polygon<StateProperties> | MultiPolygon<StateProperties> =>
+        g.type === 'Polygon' || g.type === 'MultiPolygon'
     );
-  }, []);
+    const mergedCountry = topojson.merge(topology, stateGeometries);
 
-  const latGrid = [10, 15, 20, 25, 30];
-  const lonGrid = [70, 75, 80, 85, 90, 95];
+    const proj = geoMercator().fitExtent(
+      [
+        [34, 20],
+        [width - 20, height - 28],
+      ],
+      statesFc
+    );
+
+    const pathGen = geoPath(proj);
+
+    const grat = geoGraticule()
+      .extent([
+        [66, 6],
+        [99, 38],
+      ])
+      .step([5, 5]);
+
+    const paths = statesFc.features.map((feature, idx) => ({
+      id: `${feature.properties?.st_code ?? idx}-${feature.properties?.st_nm ?? 'state'}`,
+      name: feature.properties?.st_nm ?? 'India',
+      d: pathGen(feature) ?? '',
+      feature,
+    }));
+
+    const lats = [10, 15, 20, 25, 30, 35].map((lat) => {
+      const pt = proj([68.0, lat]);
+      return { lat, y: pt ? pt[1] : 0 };
+    });
+
+    const lons = [70, 75, 80, 85, 90, 95].map((lon) => {
+      const pt = proj([lon, 6.7]);
+      return { lon, x: pt ? pt[0] : 0 };
+    });
+
+    return {
+      projection: proj,
+      stateFeatures: statesFc.features,
+      statePaths: paths,
+      countryOutlinePath: pathGen(mergedCountry) ?? '',
+      graticulePath: pathGen(grat()) ?? '',
+      latLabels: lats,
+      lonLabels: lons,
+    };
+  }, []);
 
   const activeStation =
     stations.find((s) => s.station.id === selectedStationId) ?? stations[0];
   const inspectedStation =
     stations.find((s) => s.station.id === hoveredId) ?? activeStation;
 
-  const controlCoord = project(controlStation.station.latitude, controlStation.station.longitude);
+  const activeStateName = useMemo(() => {
+    const match = stateFeatures.find((f) =>
+      geoContains(f, [inspectedStation.station.longitude, inspectedStation.station.latitude])
+    );
+    return match?.properties?.st_nm ?? '';
+  }, [stateFeatures, inspectedStation]);
+
+  const controlPt = projection([
+    controlStation.station.longitude,
+    controlStation.station.latitude,
+  ]) ?? [0, 0];
 
   const distanceToControl = activeStation.station.isControl
     ? 0
@@ -159,7 +188,7 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
             Subcontinental Spatial Airshed &amp; Wind Dispersion Map
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Coordinate-projected telemetry across 7 stations (67.5°E–96°E, 7°N–35.5°N) · Click any station node to inspect
+            Mercator-projected map of India (36 states &amp; UTs) · Click any station node to inspect atmospheric dispersion
           </p>
         </div>
 
@@ -191,6 +220,18 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setShowStateBorders((v) => !v)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+              showStateBorders
+                ? 'bg-slate-900 dark:bg-slate-100 border-slate-900 dark:border-slate-100 text-white dark:text-slate-900'
+                : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            State Borders
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowWindVectors((v) => !v)}
             className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
               showWindVectors
@@ -216,69 +257,82 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pt-5 items-stretch">
-        {/* Left: Geospatial SVG Canvas */}
+        {/* Left: Mercator-Projected SVG Map of India */}
         <div className="lg:col-span-7 bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-col justify-between">
           <svg
             viewBox={`0 0 ${width} ${height}`}
-            className="w-full h-auto select-none"
+            className="w-full max-h-[540px] h-auto mx-auto select-none"
             role="img"
-            aria-label="Spatial distribution map of Indian urban airshed monitoring stations"
+            aria-label="Mercator spatial airshed map of India showing 7 urban air quality stations"
           >
-            {/* Graticule Lines */}
-            {latGrid.map((lat) => {
-              const { y } = project(lat, LON_MIN);
-              return (
-                <g key={`lat-${lat}`}>
-                  <line
-                    x1={pad.left}
-                    x2={pad.left + plotW}
-                    y1={y}
-                    y2={y}
-                    className="stroke-slate-200/80 dark:stroke-slate-800/80"
-                    strokeWidth="1"
-                    strokeDasharray="2 3"
-                  />
-                  <text
-                    x={pad.left - 6}
-                    y={y + 3}
-                    textAnchor="end"
-                    className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]"
-                  >
-                    {lat}°N
-                  </text>
-                </g>
-              );
-            })}
-
-            {lonGrid.map((lon) => {
-              const { x } = project(LAT_MIN, lon);
-              return (
-                <g key={`lon-${lon}`}>
-                  <line
-                    x1={x}
-                    x2={x}
-                    y1={pad.top}
-                    y2={pad.top + plotH}
-                    className="stroke-slate-200/80 dark:stroke-slate-800/80"
-                    strokeWidth="1"
-                    strokeDasharray="2 3"
-                  />
-                  <text
-                    x={x}
-                    y={height - 8}
-                    textAnchor="middle"
-                    className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]"
-                  >
-                    {lon}°E
-                  </text>
-                </g>
-              );
-            })}
-
-            {/* Subcontinental Landmass */}
+            {/* Geographic Graticule */}
             <path
-              d={indiaPath}
-              className="fill-white dark:fill-slate-900 stroke-slate-300 dark:stroke-slate-700"
+              d={graticulePath}
+              fill="none"
+              className="stroke-slate-200/80 dark:stroke-slate-800/80"
+              strokeWidth="0.75"
+              strokeDasharray="2 3"
+            />
+
+            {/* Coordinate Ticks */}
+            {latLabels.map(({ lat, y }) => (
+              <text
+                key={`lat-${lat}`}
+                x={28}
+                y={y + 3}
+                textAnchor="end"
+                className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]"
+              >
+                {lat}°N
+              </text>
+            ))}
+
+            {lonLabels.map(({ lon, x }) => (
+              <text
+                key={`lon-${lon}`}
+                x={x}
+                y={height - 8}
+                textAnchor="middle"
+                className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]"
+              >
+                {lon}°E
+              </text>
+            ))}
+
+            {/* Individual Indian States & Union Territories */}
+            <g>
+              {statePaths.map((st) => {
+                const isStationState = st.name === activeStateName;
+                const isHoveredState = st.name === hoveredState;
+                return (
+                  <path
+                    key={st.id}
+                    d={st.d}
+                    onMouseEnter={() => setHoveredState(st.name)}
+                    onMouseLeave={() => setHoveredState(null)}
+                    className={`transition-colors ${
+                      isStationState
+                        ? 'fill-sky-50/90 dark:fill-sky-950/35'
+                        : isHoveredState
+                          ? 'fill-slate-100 dark:fill-slate-800/70'
+                          : 'fill-white dark:fill-slate-900'
+                    } ${
+                      showStateBorders
+                        ? 'stroke-slate-200 dark:stroke-slate-800'
+                        : 'stroke-transparent'
+                    }`}
+                    strokeWidth={showStateBorders ? 0.65 : 0}
+                    strokeLinejoin="round"
+                  />
+                );
+              })}
+            </g>
+
+            {/* National Coastline & External Border Silhouette */}
+            <path
+              d={countryOutlinePath}
+              fill="none"
+              className="stroke-slate-400 dark:stroke-slate-600 pointer-events-none"
               strokeWidth="1.25"
               strokeLinejoin="round"
             />
@@ -288,49 +342,58 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
               stations
                 .filter((s) => !s.station.isControl)
                 .map((st) => {
-                  const pt = project(st.station.latitude, st.station.longitude);
-                  const isFocused = st.station.id === selectedStationId || st.station.id === hoveredId;
+                  const pt = projection([st.station.longitude, st.station.latitude]);
+                  if (!pt) return null;
+                  const isFocused =
+                    st.station.id === selectedStationId || st.station.id === hoveredId;
                   return (
                     <line
                       key={`link-${st.station.id}`}
-                      x1={controlCoord.x}
-                      y1={controlCoord.y}
-                      x2={pt.x}
-                      y2={pt.y}
+                      x1={controlPt[0]}
+                      y1={controlPt[1]}
+                      x2={pt[0]}
+                      y2={pt[1]}
                       stroke={isFocused ? '#0284C7' : '#94A3B8'}
-                      strokeOpacity={isFocused ? 0.8 : 0.25}
+                      strokeOpacity={isFocused ? 0.85 : 0.3}
                       strokeWidth={isFocused ? 1.75 : 1}
                       strokeDasharray={isFocused ? '5 3' : '3 4'}
+                      className="pointer-events-none"
                     />
                   );
                 })}
 
             {/* Station Plume Halos, Wind Vectors, and Nodes */}
             {stations.map((st) => {
-              const { x, y } = project(st.station.latitude, st.station.longitude);
+              const pt = projection([st.station.longitude, st.station.latitude]);
+              if (!pt) return null;
+              const [x, y] = pt;
               const vis = getNaqiVisual(st.current.naqiCategory);
               const isSelected = st.station.id === selectedStationId;
               const isHovered = st.station.id === hoveredId;
 
               const rawVal = plumeMetric === 'aqi' ? st.current.aqi : st.current.pm25;
               const maxScale = plumeMetric === 'aqi' ? 400 : 180;
-              const haloRadius = 11 + Math.min(1, rawVal / maxScale) * 18;
+              const haloRadius = 11 + Math.min(1, rawVal / maxScale) * 20;
 
-              // Downwind vector (windDirectionDeg is meteorological "from", so +180 deg = blowing toward)
+              // Downwind vector (meteorological windDirectionDeg = "from", so +180 deg = blowing toward)
               const downwindRad = (((st.meteorology.windDirectionDeg + 180) % 360) * Math.PI) / 180;
               const arrowLen = Math.min(34, Math.max(12, st.meteorology.windSpeedKmh * 1.9));
               const endX = x + Math.sin(downwindRad) * arrowLen;
               const endY = y - Math.cos(downwindRad) * arrowLen;
 
-              // Label offset to prevent overlap between Delhi & Roorkee
+              // Clean non-overlapping label placement on Mercator India
               const labelOffset =
                 st.station.id === 'roorkee'
-                  ? { dx: 12, dy: -8, anchor: 'start' as const }
+                  ? { dx: 11, dy: -7, anchor: 'start' as const }
                   : st.station.id === 'delhi'
-                    ? { dx: -12, dy: 4, anchor: 'end' as const }
+                    ? { dx: -11, dy: 4, anchor: 'end' as const }
                     : st.station.id === 'mumbai'
-                      ? { dx: -12, dy: 4, anchor: 'end' as const }
-                      : { dx: 12, dy: 4, anchor: 'start' as const };
+                      ? { dx: -11, dy: 4, anchor: 'end' as const }
+                      : st.station.id === 'bangalore'
+                        ? { dx: -11, dy: 4, anchor: 'end' as const }
+                        : st.station.id === 'hyderabad'
+                          ? { dx: 11, dy: -4, anchor: 'start' as const }
+                          : { dx: 11, dy: 4, anchor: 'start' as const };
 
               return (
                 <g
@@ -346,9 +409,9 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
                     cy={y}
                     r={haloRadius}
                     fill={vis.strokeHex}
-                    fillOpacity={isSelected || isHovered ? 0.24 : 0.14}
+                    fillOpacity={isSelected || isHovered ? 0.26 : 0.15}
                     stroke={vis.strokeHex}
-                    strokeOpacity={isSelected ? 0.85 : 0.35}
+                    strokeOpacity={isSelected ? 0.9 : 0.4}
                     strokeWidth={isSelected ? 1.5 : 1}
                   />
 
@@ -391,7 +454,7 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
                     className={`text-[11px] font-medium ${
                       isSelected
                         ? 'fill-slate-950 dark:fill-white font-semibold'
-                        : 'fill-slate-700 dark:fill-slate-300'
+                        : 'fill-slate-800 dark:fill-slate-200'
                     }`}
                   >
                     {st.station.name}
@@ -415,9 +478,18 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
           {/* Compact Map Legend & Hover HUD */}
           <div className="pt-2 mt-1 border-t border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 px-1">
             <span>
-              {inspectedStation.station.name}: {inspectedStation.station.latitude.toFixed(2)}°N, {inspectedStation.station.longitude.toFixed(2)}°E · {inspectedStation.meteorology.windSpeedKmh} km/h {inspectedStation.meteorology.windCompass}
+              {inspectedStation.station.name}
+              {activeStateName ? ` (${activeStateName})` : ''}:{' '}
+              {inspectedStation.station.latitude.toFixed(2)}°N,{' '}
+              {inspectedStation.station.longitude.toFixed(2)}°E ·{' '}
+              {inspectedStation.meteorology.windSpeedKmh} km/h{' '}
+              {inspectedStation.meteorology.windCompass}
             </span>
-            <span>Halo = {plumeMetric === 'aqi' ? 'NAQI intensity' : 'PM2.5 load'}</span>
+            <span>
+              {hoveredState
+                ? `Region: ${hoveredState}`
+                : `Halo = ${plumeMetric === 'aqi' ? 'NAQI intensity' : 'PM2.5 load'}`}
+            </span>
           </div>
         </div>
 
@@ -452,7 +524,8 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
               <div>
                 <div className="text-slate-400">Advection Vector</div>
                 <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 tabular-nums">
-                  {activeStation.meteorology.windSpeedKmh} km/h from {activeStation.meteorology.windCompass} ({activeStation.meteorology.windDirectionDeg}°)
+                  {activeStation.meteorology.windSpeedKmh} km/h from{' '}
+                  {activeStation.meteorology.windCompass} ({activeStation.meteorology.windDirectionDeg}°)
                 </div>
               </div>
               <div>
@@ -470,7 +543,9 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
           <div className="flex-1 flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">
-                <span>Cross-Airshed Spatial Gradient ({plumeMetric === 'aqi' ? 'NAQI' : 'PM2.5'})</span>
+                <span>
+                  Cross-Airshed Spatial Gradient ({plumeMetric === 'aqi' ? 'NAQI' : 'PM2.5'})
+                </span>
                 <span className="font-mono font-normal">High → Low</span>
               </div>
 
@@ -503,7 +578,8 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
                         </span>
                         <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
                           {val}
-                          {plumeMetric === 'pm25' ? ' µg/m³' : ' NAQI'} · {st.meteorology.windSpeedKmh} km/h
+                          {plumeMetric === 'pm25' ? ' µg/m³' : ' NAQI'} ·{' '}
+                          {st.meteorology.windSpeedKmh} km/h
                         </span>
                       </div>
                       <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
