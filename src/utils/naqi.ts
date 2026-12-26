@@ -148,7 +148,7 @@ export function exportSnapshotCsv(snapshot: AirQualitySnapshot): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `vayu_mitra_telemetry_${snapshot.fetchedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
+  link.download = `vaayurveda_telemetry_${snapshot.fetchedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -237,7 +237,7 @@ export function exportForecast48hCsv(station: StationTelemetry): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `vayu_mitra_48h_forecast_${station.station.id}_${station.forecast48h.generatedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
+  link.download = `vaayurveda_48h_forecast_${station.station.id}_${station.forecast48h.generatedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

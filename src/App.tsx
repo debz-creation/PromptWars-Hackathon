@@ -30,8 +30,8 @@ import {
   getNaqiVisual,
 } from './utils/naqi.ts';
 
-const CUSTOM_STORAGE_KEY = 'vayu_mitra_custom_stations_v1';
-const LEGACY_CUSTOM_STORAGE_KEY = 'vayuscope_custom_stations_v1';
+const CUSTOM_STORAGE_KEY = 'vaayurveda_custom_stations_v1';
+const LEGACY_CUSTOM_STORAGE_KEYS = ['vayu_mitra_custom_stations_v1', 'vayuscope_custom_stations_v1'];
 
 const WORKSPACE_TABS: { id: WorkspaceTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
@@ -45,7 +45,8 @@ function loadSavedCustomSpecs(): CustomStationSpec[] {
   try {
     const raw =
       window.localStorage.getItem(CUSTOM_STORAGE_KEY) ??
-      window.localStorage.getItem(LEGACY_CUSTOM_STORAGE_KEY);
+      LEGACY_CUSTOM_STORAGE_KEYS.map((k) => window.localStorage.getItem(k)).find(Boolean) ??
+      null;
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -402,7 +403,7 @@ export default function App() {
             onClick={() => setActiveTab('overview')}
             className="text-xl font-display font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Vayu-Mitra
+            Vaayurveda
           </button>
 
           {/* Zone 2: 5 concise single-line workspace tabs */}
@@ -1096,7 +1097,7 @@ export default function App() {
 
       <footer className="max-w-[1400px] mx-auto px-4 sm:px-6 py-6 mt-8 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
         <div>
-          Vayu-Mitra Urban Air Quality Monitor · {allStations.length} active stations · Baseline: {baselineLabel}
+          Vaayurveda Urban Air Quality Monitor · {allStations.length} active stations · Baseline: {baselineLabel}
         </div>
         <div className="font-mono">
           {snapshot ? `Source: ${snapshot.source}` : 'CPCB India NAQI & Open-Meteo CAMS/ERA5'}

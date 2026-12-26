@@ -277,7 +277,7 @@ async function createServer() {
   const port = Number(process.env.PORT || 3000);
   const server = app.listen(port, '0.0.0.0', () => {
     telemetryStreamHub.start();
-    console.log(`Vayu-Mitra Air Quality Monitor listening on http://0.0.0.0:${port}`);
+    console.log(`Vaayurveda Air Quality Monitor listening on http://0.0.0.0:${port}`);
   });
 
   const shutdown = () => {
