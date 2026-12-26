@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowUpDown } from 'lucide-react';
+import { ArrowUpDown, X } from 'lucide-react';
 import type { StationId, StationTelemetry } from '../types/airQuality.ts';
 import { formatSigned, getNaqiVisual } from '../utils/naqi.ts';
 
@@ -8,16 +8,43 @@ type SortKey = 'aqi' | 'pm25' | 'pm10' | 'no2' | 'wind' | 'delta';
 interface StationMatrixTableProps {
   stations: StationTelemetry[];
   selectedStationId: StationId;
+  baselineStation?: StationTelemetry;
+  baselineLabel?: string;
   onSelectStation: (id: StationId) => void;
+  onRemoveCustom?: (id: StationId) => void;
 }
 
 export const StationMatrixTable: React.FC<StationMatrixTableProps> = ({
   stations,
   selectedStationId,
+  baselineStation,
+  baselineLabel = 'Roorkee control baseline',
   onSelectStation,
+  onRemoveCustom,
 }) => {
   const [sortKey, setSortKey] = useState<SortKey>('aqi');
   const [sortAsc, setSortAsc] = useState(false);
+
+  const baselineShort = baselineStation?.station.isAggregate
+    ? '7-City Avg'
+    : baselineStation?.station.name ?? 'Roorkee';
+
+  const getDelta = (s: StationTelemetry) => {
+    if (!baselineStation) {
+      return {
+        isRef: Boolean(s.station.isControl),
+        aqiDiff: s.vsControl.aqiDiff,
+        aqiRatio: s.vsControl.aqiRatio,
+      };
+    }
+    const isRef = s.station.id === baselineStation.station.id;
+    const baseAqi = Math.max(1, baselineStation.current.aqi);
+    return {
+      isRef,
+      aqiDiff: s.current.aqi - baselineStation.current.aqi,
+      aqiRatio: Math.round((s.current.aqi / baseAqi) * 100) / 100,
+    };
+  };
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -44,14 +71,14 @@ export const StationMatrixTable: React.FC<StationMatrixTableProps> = ({
           case 'wind':
             return s.meteorology.windSpeedKmh;
           case 'delta':
-            return s.vsControl.aqiDiff;
+            return baselineStation ? s.current.aqi - baselineStation.current.aqi : s.vsControl.aqiDiff;
         }
       };
       const diff = getVal(a) - getVal(b);
       return sortAsc ? diff : -diff;
     });
     return copy;
-  }, [stations, sortKey, sortAsc]);
+  }, [stations, sortKey, sortAsc, baselineStation]);
 
   const SortHeader: React.FC<{ label: string; k: SortKey; align?: 'left' | 'right' }> = ({
     label,
@@ -81,10 +108,10 @@ export const StationMatrixTable: React.FC<StationMatrixTableProps> = ({
       <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            7-Station Comparative Airshed Matrix
+            {stations.length}-Station Comparative Airshed Matrix
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Indian metro hubs benchmarked against Roorkee control baseline · Click any row to inspect
+            Monitored airsheds benchmarked against {baselineLabel} · Click any row to inspect
           </p>
         </div>
       </div>
@@ -107,13 +134,14 @@ export const StationMatrixTable: React.FC<StationMatrixTableProps> = ({
                 SO₂ / O₃
               </th>
               <SortHeader label="Wind · BLH" k="wind" />
-              <SortHeader label="Δ vs Roorkee" k="delta" />
+              <SortHeader label={`Δ vs ${baselineShort}`} k="delta" />
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
             {sorted.map((st) => {
               const vis = getNaqiVisual(st.current.naqiCategory);
               const isSelected = st.station.id === selectedStationId;
+              const delta = getDelta(st);
               return (
                 <tr
                   key={st.station.id}
@@ -125,18 +153,37 @@ export const StationMatrixTable: React.FC<StationMatrixTableProps> = ({
                   }`}
                 >
                   <td className="py-3 px-4 whitespace-nowrap">
-                    <div className="flex flex-col">
-                      <span className="font-medium text-slate-900 dark:text-slate-100">
-                        {st.station.name}
-                        {st.station.isControl ? (
-                          <span className="ml-2 text-xs font-mono text-sky-700 dark:text-sky-400">
-                            [Control]
-                          </span>
-                        ) : null}
-                      </span>
-                      <span className="text-xs text-slate-500 dark:text-slate-400">
-                        {st.station.region} · {st.station.zoneLabel}
-                      </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-col">
+                        <span className="font-medium text-slate-900 dark:text-slate-100">
+                          {st.station.name}
+                          {st.station.isControl ? (
+                            <span className="ml-2 text-xs font-mono text-sky-700 dark:text-sky-400">
+                              [Control]
+                            </span>
+                          ) : st.station.isCustom ? (
+                            <span className="ml-2 text-xs font-mono text-indigo-600 dark:text-indigo-400">
+                              [Custom]
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          {st.station.region} · {st.station.zoneLabel}
+                        </span>
+                      </div>
+                      {st.station.isCustom && onRemoveCustom && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveCustom(st.station.id);
+                          }}
+                          title={`Remove ${st.station.name}`}
+                          className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </td>
                   <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
@@ -163,17 +210,17 @@ export const StationMatrixTable: React.FC<StationMatrixTableProps> = ({
                     {st.meteorology.windSpeedKmh.toFixed(1)} km/h · {st.meteorology.boundaryLayerHeightM} m
                   </td>
                   <td className="py-3 px-3 text-right font-mono tabular-nums text-xs whitespace-nowrap">
-                    {st.station.isControl ? (
+                    {delta.isRef ? (
                       <span className="text-slate-500 dark:text-slate-400">Baseline (0)</span>
                     ) : (
                       <span
                         className={
-                          st.vsControl.aqiDiff > 0
+                          delta.aqiDiff > 0
                             ? 'text-orange-700 dark:text-orange-400 font-medium'
                             : 'text-emerald-700 dark:text-emerald-400 font-medium'
                         }
                       >
-                        {formatSigned(st.vsControl.aqiDiff)} ({st.vsControl.aqiRatio.toFixed(2)}x)
+                        {formatSigned(delta.aqiDiff)} ({delta.aqiRatio.toFixed(2)}x)
                       </span>
                     )}
                   </td>

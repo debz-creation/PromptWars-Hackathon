@@ -22,12 +22,20 @@ const METRICS: MetricConfig[] = [
 interface DiurnalChartProps {
   station: StationTelemetry;
   control: StationTelemetry;
+  baselineLabel?: string;
 }
 
-export const DiurnalChart: React.FC<DiurnalChartProps> = ({ station, control }) => {
+export const DiurnalChart: React.FC<DiurnalChartProps> = ({
+  station,
+  control,
+  baselineLabel,
+}) => {
   const [metric, setMetric] = useState<MetricKey>('pm25');
   const [windowMode, setWindowMode] = useState<WindowMode>('past');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const isSameAsControl = station.station.id === control.station.id;
+  const resolvedBaselineLabel =
+    baselineLabel ?? (control.station.isAggregate ? '7-City Avg' : `${control.station.name} Control`);
 
   const metricMeta = METRICS.find((m) => m.key === metric) ?? METRICS[0];
   const primarySeries: HourlyPoint[] = windowMode === 'past' ? station.hourly24h : station.forecast24h;
@@ -107,7 +115,7 @@ export const DiurnalChart: React.FC<DiurnalChartProps> = ({ station, control }) 
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
         <div>
           <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Diurnal Trajectory vs. Roorkee Control
+            Diurnal Trajectory vs. {resolvedBaselineLabel}
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             {windowMode === 'past' ? 'Trailing 24-hour hourly observations' : 'Next 24-hour atmospheric dispersion forecast'} · {metricMeta.label} ({metricMeta.unit})
@@ -169,9 +177,9 @@ export const DiurnalChart: React.FC<DiurnalChartProps> = ({ station, control }) 
             <span className="text-sky-700 dark:text-sky-400 font-semibold">
               {station.station.name}: {activePrimary.val} {metricMeta.unit}
             </span>
-            {!station.station.isControl && activeControl && (
+            {!isSameAsControl && activeControl && (
               <span className="text-slate-500 dark:text-slate-400">
-                Roorkee: {activeControl.val} {metricMeta.unit}
+                {control.station.isAggregate ? '7-City Avg' : control.station.name}: {activeControl.val} {metricMeta.unit}
               </span>
             )}
           </div>
@@ -186,7 +194,7 @@ export const DiurnalChart: React.FC<DiurnalChartProps> = ({ station, control }) 
           onMouseMove={handleMouseMove}
           onMouseLeave={() => setHoverIdx(null)}
           role="img"
-          aria-label={`Diurnal ${metricMeta.label} comparison chart for ${station.station.name} and Roorkee control`}
+          aria-label={`Diurnal ${metricMeta.label} comparison chart for ${station.station.name} and ${resolvedBaselineLabel}`}
         >
           <defs>
             <linearGradient id="primaryAreaGrad" x1="0" y1="0" x2="0" y2="1">
@@ -238,7 +246,7 @@ export const DiurnalChart: React.FC<DiurnalChartProps> = ({ station, control }) 
           {areaPath && <path d={areaPath} fill="url(#primaryAreaGrad)" />}
 
           {/* Control Baseline Curve (Dashed) */}
-          {!station.station.isControl && controlPoints.length > 1 && (
+          {!isSameAsControl && controlPoints.length > 1 && (
             <path
               d={buildPath(controlPoints)}
               fill="none"
@@ -272,7 +280,7 @@ export const DiurnalChart: React.FC<DiurnalChartProps> = ({ station, control }) 
                 strokeWidth="1"
                 strokeDasharray="3 3"
               />
-              {!station.station.isControl && activeControl && (
+              {!isSameAsControl && activeControl && (
                 <circle
                   cx={activeControl.x}
                   cy={activeControl.y}
@@ -300,10 +308,10 @@ export const DiurnalChart: React.FC<DiurnalChartProps> = ({ station, control }) 
             <span className="w-4 h-0.5 bg-sky-600 inline-block" />
             <span className="font-medium text-slate-700 dark:text-slate-300">{station.station.name}</span>
           </span>
-          {!station.station.isControl && (
+          {!isSameAsControl && (
             <span className="inline-flex items-center gap-2">
               <span className="w-4 border-t-2 border-dashed border-slate-500 inline-block" />
-              <span>Roorkee Control</span>
+              <span>{resolvedBaselineLabel}</span>
             </span>
           )}
         </div>

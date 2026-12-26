@@ -3,14 +3,26 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getLiveAirQualitySnapshot, STATIONS } from './server/airQualityService.ts';
+import {
+  fetchCustomStationTelemetry,
+  getLiveAirQualitySnapshot,
+  searchLocations,
+  STATIONS,
+} from './server/airQualityService.ts';
+import { telemetryStreamHub } from './server/telemetryStream.ts';
 import {
   chatWithAtmosphericAssistant,
   GeminiServiceError,
   generateHealthAdvisory,
   getCachedHealthAdvisory,
 } from './server/geminiAssistant.ts';
-import type { AssistantChatMessage, HealthProfileId, StationId } from './src/types/airQuality.ts';
+import type {
+  AssistantChatMessage,
+  HealthProfileId,
+  StationId,
+  StationMeta,
+  StationTelemetry,
+} from './src/types/airQuality.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,11 +47,95 @@ async function createServer() {
   app.get('/api/air-quality', async (req, res) => {
     try {
       const force = req.query.force === 'true';
-      const snapshot = await getLiveAirQualitySnapshot(force);
+      if (force) {
+        const { snapshot } = await telemetryStreamHub.refreshAndBroadcast('manual', true);
+        res.json(snapshot);
+        return;
+      }
+      const snapshot = await getLiveAirQualitySnapshot(false);
+      telemetryStreamHub.recordSnapshot(snapshot);
       res.json(snapshot);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch live air quality telemetry.';
       console.error('[api/air-quality]', message);
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/telemetry/stream', (req, res) => {
+    void telemetryStreamHub.subscribe(req, res);
+  });
+
+  app.post('/api/telemetry/refresh', async (_req, res) => {
+    try {
+      const result = await telemetryStreamHub.refreshAndBroadcast('manual', true);
+      res.json(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to broadcast live telemetry refresh.';
+      console.error('[api/telemetry/refresh]', message);
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/geocode', async (req, res) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      if (q.trim().length < 2) {
+        res.json({ results: [] });
+        return;
+      }
+      const results = await searchLocations(q);
+      res.json({ results });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Geocoding lookup failed.';
+      console.error('[api/geocode]', message);
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/air-quality/custom', async (req, res) => {
+    try {
+      const name = typeof req.query.name === 'string' ? req.query.name.trim() : '';
+      const region = typeof req.query.region === 'string' ? req.query.region.trim() : '';
+      const idParam = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+      const lat = Number(req.query.lat);
+      const lon = Number(req.query.lon);
+      const elevation = Number(req.query.elevation ?? 50);
+      const force = req.query.force === 'true';
+
+      if (!name || !Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        res.status(400).json({ error: 'Valid name, latitude (-90..90), and longitude (-180..180) are required.' });
+        return;
+      }
+
+      const snapshot = await getLiveAirQualitySnapshot(false);
+      const control =
+        snapshot.stations.find((s) => s.station.id === snapshot.controlStationId) ??
+        snapshot.stations[snapshot.stations.length - 1];
+
+      const stationId =
+        idParam || `custom-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${lat.toFixed(2)}-${lon.toFixed(2)}`;
+
+      const meta: StationMeta = {
+        id: stationId,
+        name: name.slice(0, 60),
+        region: region.slice(0, 80) || 'Custom Location',
+        zoneLabel: 'Custom Station Pin',
+        role: 'urban',
+        isControl: false,
+        isCustom: true,
+        latitude: Math.round(lat * 100) / 100,
+        longitude: Math.round(lon * 100) / 100,
+        elevationM: Number.isFinite(elevation) ? Math.round(elevation) : 50,
+        monitoringContext:
+          'User-added custom city/neighborhood station powered by live Open-Meteo CAMS/ERA5 feeds and local 48h ridge forecasting.',
+      };
+
+      const telemetry = await fetchCustomStationTelemetry(meta, control, force);
+      res.json(telemetry);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch custom location telemetry.';
+      console.error('[api/air-quality/custom]', message);
       res.status(502).json({ error: message });
     }
   });
@@ -49,7 +145,7 @@ async function createServer() {
       const stationId = req.query.stationId as StationId;
       const profileId = req.query.profileId as HealthProfileId;
 
-      if (!VALID_STATIONS.has(stationId)) {
+      if (!stationId || (!VALID_STATIONS.has(stationId) && !stationId.startsWith('custom-'))) {
         res.status(400).json({ error: 'Invalid stationId requested.' });
         return;
       }
@@ -74,8 +170,9 @@ async function createServer() {
       const stationId = req.body?.stationId as StationId;
       const profileId = req.body?.profileId as HealthProfileId;
       const forceRefresh = Boolean(req.body?.force);
+      const customStation = req.body?.customStation as StationTelemetry | undefined;
 
-      if (!VALID_STATIONS.has(stationId)) {
+      if (!stationId || (!VALID_STATIONS.has(stationId) && !customStation?.station?.id)) {
         res.status(400).json({ error: 'Invalid stationId requested.' });
         return;
       }
@@ -85,7 +182,13 @@ async function createServer() {
       }
 
       const snapshot = await getLiveAirQualitySnapshot(false);
-      const advisory = await generateHealthAdvisory(snapshot, stationId, profileId, forceRefresh);
+      const advisory = await generateHealthAdvisory(
+        snapshot,
+        stationId,
+        profileId,
+        forceRefresh,
+        VALID_STATIONS.has(stationId) ? undefined : customStation
+      );
       res.json(advisory);
     } catch (error) {
       if (error instanceof GeminiServiceError) {
@@ -109,8 +212,9 @@ async function createServer() {
       const stationId = req.body?.stationId as StationId;
       const profileId = req.body?.profileId as HealthProfileId;
       const messages = req.body?.messages as AssistantChatMessage[];
+      const customStation = req.body?.customStation as StationTelemetry | undefined;
 
-      if (!VALID_STATIONS.has(stationId)) {
+      if (!stationId || (!VALID_STATIONS.has(stationId) && !customStation?.station?.id)) {
         res.status(400).json({ error: 'Invalid stationId requested.' });
         return;
       }
@@ -124,7 +228,13 @@ async function createServer() {
       }
 
       const snapshot = await getLiveAirQualitySnapshot(false);
-      const reply = await chatWithAtmosphericAssistant(snapshot, stationId, profileId, messages);
+      const reply = await chatWithAtmosphericAssistant(
+        snapshot,
+        stationId,
+        profileId,
+        messages,
+        VALID_STATIONS.has(stationId) ? undefined : customStation
+      );
       res.json({ reply, timestamp: new Date().toISOString() });
     } catch (error) {
       if (error instanceof GeminiServiceError) {
@@ -165,9 +275,17 @@ async function createServer() {
   }
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`VayuScope Air Quality Monitor listening on http://0.0.0.0:${port}`);
+  const server = app.listen(port, '0.0.0.0', () => {
+    telemetryStreamHub.start();
+    console.log(`Vayu-Mitra Air Quality Monitor listening on http://0.0.0.0:${port}`);
   });
+
+  const shutdown = () => {
+    telemetryStreamHub.stop();
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 createServer().catch((err) => {

@@ -148,9 +148,99 @@ export function exportSnapshotCsv(snapshot: AirQualitySnapshot): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `vayuscope_telemetry_${snapshot.fetchedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
+  link.download = `vayu_mitra_telemetry_${snapshot.fetchedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+const PM25_BP = [
+  { cLow: 0, cHigh: 30, iLow: 0, iHigh: 50 },
+  { cLow: 30.1, cHigh: 60, iLow: 51, iHigh: 100 },
+  { cLow: 60.1, cHigh: 90, iLow: 101, iHigh: 200 },
+  { cLow: 90.1, cHigh: 120, iLow: 201, iHigh: 300 },
+  { cLow: 120.1, cHigh: 250, iLow: 301, iHigh: 400 },
+  { cLow: 250.1, cHigh: 500, iLow: 401, iHigh: 500 },
+];
+
+export function calcPm25SubIndex(pm25: number): number {
+  const safeVal = Math.max(0, pm25);
+  for (const bp of PM25_BP) {
+    if (safeVal <= bp.cHigh) {
+      const ratio = (safeVal - bp.cLow) / Math.max(0.0001, bp.cHigh - bp.cLow);
+      return Math.round(bp.iLow + ratio * (bp.iHigh - bp.iLow));
+    }
+  }
+  return 500;
+}
+
+export function exportForecast48hCsv(station: StationTelemetry): void {
+  const headers = [
+    'Step_Hour',
+    'Timestamp_IST',
+    'Day',
+    'Hour',
+    'Model_NAQI',
+    'NAQI_Lower_80',
+    'NAQI_Upper_80',
+    'Category',
+    'Dominant_Pollutant',
+    'CAMS_Ref_NAQI',
+    'Model_PM2.5_ug_m3',
+    'PM2.5_Lower_80',
+    'PM2.5_Upper_80',
+    'Model_PM10_ug_m3',
+    'Model_NO2_ug_m3',
+    'Model_SO2_ug_m3',
+    'Model_O3_ug_m3',
+    'Model_CO_mg_m3',
+    'Temp_C',
+    'Humidity_Pct',
+    'Wind_kmh',
+    'Boundary_Layer_m',
+    'Precipitation_mm',
+    'Ventilation_m2_s',
+    'Dispersion_Class',
+  ];
+
+  const rows = station.forecast48h.points.map((p) => [
+    `+${p.stepHour}h`,
+    p.time,
+    `"${p.dayLabel}"`,
+    p.hourLabel,
+    p.aqi,
+    p.aqiLower,
+    p.aqiUpper,
+    p.naqiCategory,
+    p.dominantPollutant,
+    p.camsAqi,
+    p.pm25,
+    p.pm25Lower,
+    p.pm25Upper,
+    p.pm10,
+    p.no2,
+    p.so2,
+    p.o3,
+    p.co,
+    p.temperatureC,
+    p.humidityPct,
+    p.windSpeedKmh,
+    p.boundaryLayerHeightM,
+    p.precipitationMm,
+    p.ventilationIndex,
+    p.dispersionClass,
+  ]);
+
+  const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `vayu_mitra_48h_forecast_${station.station.id}_${station.forecast48h.generatedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+

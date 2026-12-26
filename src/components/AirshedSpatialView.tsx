@@ -18,6 +18,7 @@ interface AirshedSpatialViewProps {
   stations: StationTelemetry[];
   selectedStationId: StationId;
   controlStation: StationTelemetry;
+  baselineLabel?: string;
   onSelectStation: (id: StationId) => void;
 }
 
@@ -47,8 +48,12 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
   stations,
   selectedStationId,
   controlStation,
+  baselineLabel,
   onSelectStation,
 }) => {
+  const resolvedBaselineLabel =
+    baselineLabel ??
+    (controlStation.station.isAggregate ? '7-City Avg' : `${controlStation.station.name} Control`);
   const [plumeMetric, setPlumeMetric] = useState<PlumeMetric>('aqi');
   const [showWindVectors, setShowWindVectors] = useState(true);
   const [showControlLinks, setShowControlLinks] = useState(true);
@@ -140,28 +145,39 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
     return match?.properties?.st_nm ?? '';
   }, [stateFeatures, inspectedStation]);
 
-  const controlPt = projection([
-    controlStation.station.longitude,
-    controlStation.station.latitude,
-  ]) ?? [0, 0];
+  const isSameAsControl = activeStation.station.id === controlStation.station.id;
+  const controlLat = controlStation.station.isAggregate ? 21.14 : controlStation.station.latitude;
+  const controlLon = controlStation.station.isAggregate ? 79.09 : controlStation.station.longitude;
 
-  const distanceToControl = activeStation.station.isControl
+  const controlPt = projection([controlLon, controlLat]) ?? [0, 0];
+
+  const distanceToControl = isSameAsControl
     ? 0
     : haversineKm(
-        controlStation.station.latitude,
-        controlStation.station.longitude,
+        controlLat,
+        controlLon,
         activeStation.station.latitude,
         activeStation.station.longitude
       );
 
-  const bearingFromControl = activeStation.station.isControl
+  const bearingFromControl = isSameAsControl
     ? 'Baseline'
     : compassBearing(
-        controlStation.station.latitude,
-        controlStation.station.longitude,
+        controlLat,
+        controlLon,
         activeStation.station.latitude,
         activeStation.station.longitude
       );
+
+  const deltaAqi = activeStation.current.aqi - controlStation.current.aqi;
+  const deltaPm25 = Math.round((activeStation.current.pm25 - controlStation.current.pm25) * 10) / 10;
+
+  const isInMapBounds = (pt: [number, number] | null): pt is [number, number] =>
+    Boolean(pt && pt[0] >= -8 && pt[0] <= width + 8 && pt[1] >= -8 && pt[1] <= height + 8);
+
+  const offMapStations = stations.filter(
+    (s) => !isInMapBounds(projection([s.station.longitude, s.station.latitude]))
+  );
 
   const getTerrainClass = (elevationM: number): string => {
     if (elevationM <= 30) return 'Coastal / Deltaic (<30 m)';
@@ -263,7 +279,7 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
             viewBox={`0 0 ${width} ${height}`}
             className="w-full max-h-[540px] h-auto mx-auto select-none"
             role="img"
-            aria-label="Mercator spatial airshed map of India showing 7 urban air quality stations"
+            aria-label={`Mercator spatial airshed map of India showing ${stations.length} urban air quality stations`}
           >
             {/* Geographic Graticule */}
             <path
@@ -337,13 +353,13 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
               strokeLinejoin="round"
             />
 
-            {/* Geodesic Control Vectors from Roorkee */}
+            {/* Geodesic Control Vectors from active baseline */}
             {showControlLinks &&
               stations
-                .filter((s) => !s.station.isControl)
+                .filter((s) => s.station.id !== controlStation.station.id)
                 .map((st) => {
                   const pt = projection([st.station.longitude, st.station.latitude]);
-                  if (!pt) return null;
+                  if (!isInMapBounds(pt)) return null;
                   const isFocused =
                     st.station.id === selectedStationId || st.station.id === hoveredId;
                   return (
@@ -362,10 +378,42 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
                   );
                 })}
 
+            {/* Aggregate 7-City Centroid Origin Marker */}
+            {controlStation.station.isAggregate && showControlLinks && (
+              <g className="pointer-events-none">
+                <circle
+                  cx={controlPt[0]}
+                  cy={controlPt[1]}
+                  r="11"
+                  fill="none"
+                  stroke="#0284C7"
+                  strokeWidth="1.25"
+                  strokeDasharray="3 2"
+                  strokeOpacity="0.7"
+                />
+                <circle
+                  cx={controlPt[0]}
+                  cy={controlPt[1]}
+                  r="4"
+                  fill="#0284C7"
+                  className="stroke-white dark:stroke-slate-950"
+                  strokeWidth="1.5"
+                />
+                <text
+                  x={controlPt[0]}
+                  y={controlPt[1] - 14}
+                  textAnchor="middle"
+                  className="fill-sky-700 dark:fill-sky-400 font-mono text-[9.5px] font-semibold"
+                >
+                  7-City Avg
+                </text>
+              </g>
+            )}
+
             {/* Station Plume Halos, Wind Vectors, and Nodes */}
             {stations.map((st) => {
               const pt = projection([st.station.longitude, st.station.latitude]);
-              if (!pt) return null;
+              if (!isInMapBounds(pt)) return null;
               const [x, y] = pt;
               const vis = getNaqiVisual(st.current.naqiCategory);
               const isSelected = st.station.id === selectedStationId;
@@ -488,7 +536,9 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
             <span>
               {hoveredState
                 ? `Region: ${hoveredState}`
-                : `Halo = ${plumeMetric === 'aqi' ? 'NAQI intensity' : 'PM2.5 load'}`}
+                : offMapStations.length > 0
+                  ? `${offMapStations.length} outside India bounds (listed right)`
+                  : `Halo = ${plumeMetric === 'aqi' ? 'NAQI intensity' : 'PM2.5 load'}`}
             </span>
           </div>
         </div>
@@ -514,11 +564,11 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
                 </div>
               </div>
               <div>
-                <div className="text-slate-400">Distance vs Roorkee Control</div>
+                <div className="text-slate-400">Distance vs {resolvedBaselineLabel}</div>
                 <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 tabular-nums">
-                  {activeStation.station.isControl
+                  {isSameAsControl
                     ? '0 km (Control Origin)'
-                    : `${distanceToControl} km ${bearingFromControl}`}
+                    : `${distanceToControl} km ${bearingFromControl}${controlStation.station.isAggregate ? ' of centroid' : ''}`}
                 </div>
               </div>
               <div>
@@ -529,11 +579,11 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
                 </div>
               </div>
               <div>
-                <div className="text-slate-400">Spatial Delta vs Control</div>
+                <div className="text-slate-400">Spatial Delta vs {resolvedBaselineLabel}</div>
                 <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 tabular-nums">
-                  {activeStation.station.isControl
+                  {isSameAsControl
                     ? 'Reference (1.00x)'
-                    : `${formatSigned(activeStation.vsControl.aqiDiff)} NAQI · ${formatSigned(activeStation.vsControl.pm25Diff)} µg/m³`}
+                    : `${formatSigned(deltaAqi)} NAQI · ${formatSigned(deltaPm25)} µg/m³`}
                 </div>
               </div>
             </div>
@@ -573,6 +623,10 @@ export const AirshedSpatialView: React.FC<AirshedSpatialViewProps> = ({
                           {st.station.isControl ? (
                             <span className="ml-1.5 font-mono text-[11px] text-sky-700 dark:text-sky-400">
                               [Control]
+                            </span>
+                          ) : st.station.isCustom ? (
+                            <span className="ml-1.5 font-mono text-[11px] text-indigo-600 dark:text-indigo-400">
+                              [Custom]
                             </span>
                           ) : null}
                         </span>

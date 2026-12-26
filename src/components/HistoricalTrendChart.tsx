@@ -14,16 +14,33 @@ const CITY_COLORS: Record<StationId, { hex: string; dotClass: string }> = {
   roorkee: { hex: '#64748B', dotClass: 'bg-slate-500' },
 };
 
+const CUSTOM_PALETTE = [
+  { hex: '#EC4899', dotClass: 'bg-pink-500' },
+  { hex: '#F97316', dotClass: 'bg-orange-500' },
+  { hex: '#6366F1', dotClass: 'bg-indigo-500' },
+  { hex: '#14B8A6', dotClass: 'bg-teal-500' },
+  { hex: '#8B5CF6', dotClass: 'bg-violet-500' },
+];
+
+function getCityColor(id: string): { hex: string; dotClass: string } {
+  if (CITY_COLORS[id]) return CITY_COLORS[id];
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  return CUSTOM_PALETTE[hash % CUSTOM_PALETTE.length];
+}
+
 interface HistoricalTrendChartProps {
   stations: StationTelemetry[];
   selectedStationId: StationId;
   controlStationId: StationId;
+  baselineLabel?: string;
 }
 
 export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
   stations,
   selectedStationId,
   controlStationId,
+  baselineLabel = 'Roorkee control',
 }) => {
   const [metric, setMetric] = useState<TrendMetric>('aqi');
   const [aggMode, setAggMode] = useState<AggregationMode>('avg');
@@ -142,7 +159,7 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
             7-Day Historical Comparative Trend
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Toggle cities below to compare trailing 7-day {metric === 'aqi' ? 'Indian NAQI' : 'PM2.5 (µg/m³)'} trajectories against Roorkee control
+            Toggle cities below to compare trailing 7-day {metric === 'aqi' ? 'Indian NAQI' : 'PM2.5 (µg/m³)'} trajectories against {baselineLabel}
           </p>
         </div>
 
@@ -204,7 +221,7 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           {stations.map((st) => {
             const isOn = activeIds.includes(st.station.id);
-            const color = CITY_COLORS[st.station.id] ?? { hex: '#0284C7', dotClass: 'bg-sky-600' };
+            const color = getCityColor(st.station.id);
             return (
               <button
                 key={st.station.id}
@@ -222,7 +239,13 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
                 />
                 <span>
                   {st.station.name}
-                  {st.station.isControl ? ' · Control' : ''}
+                  {st.station.isAggregate
+                    ? ' · Baseline'
+                    : st.station.isControl
+                      ? ' · Control'
+                      : st.station.isCustom
+                        ? ' · Custom'
+                        : ''}
                 </span>
               </button>
             );
@@ -249,7 +272,7 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
             onClick={() => setActiveIds(stations.map((s) => s.station.id))}
             className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 underline underline-offset-4 whitespace-nowrap shrink-0"
           >
-            Compare All 7
+            Compare All {stations.length}
           </button>
         </div>
       </div>
@@ -262,7 +285,7 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
         <div className="flex flex-wrap items-center gap-4">
           {seriesCoords.map(({ station, points }) => {
             const pt = points[activeDayIdx];
-            const color = CITY_COLORS[station.station.id]?.hex ?? '#0284C7';
+            const color = getCityColor(station.station.id).hex;
             return (
               <span key={station.station.id} className="inline-flex items-center gap-1.5">
                 <span
@@ -385,8 +408,9 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
 
           {/* Multi-City Curves */}
           {seriesCoords.map(({ station, points }) => {
-            const color = CITY_COLORS[station.station.id]?.hex ?? '#0284C7';
-            const isControl = station.station.isControl;
+            const color = getCityColor(station.station.id).hex;
+            const isBaseline =
+              station.station.id === controlStationId || Boolean(station.station.isAggregate);
             const activePt = points[activeDayIdx];
 
             return (
@@ -395,8 +419,8 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
                   d={buildPath(points)}
                   fill="none"
                   stroke={color}
-                  strokeWidth={isControl ? 2 : 2.25}
-                  strokeDasharray={isControl ? '6 4' : undefined}
+                  strokeWidth={isBaseline ? 2 : 2.25}
+                  strokeDasharray={isBaseline ? '6 4' : undefined}
                   strokeLinejoin="round"
                   strokeLinecap="round"
                 />
@@ -440,7 +464,7 @@ export const HistoricalTrendChart: React.FC<HistoricalTrendChartProps> = ({
           const first = vals[0] ?? 0;
           const last = vals[vals.length - 1] ?? 0;
           const deltaPct = first > 0 ? Math.round(((last - first) / first) * 100) : 0;
-          const color = CITY_COLORS[st.station.id]?.hex ?? '#0284C7';
+          const color = getCityColor(st.station.id).hex;
 
           return (
             <div

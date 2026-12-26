@@ -210,9 +210,13 @@ export async function generateHealthAdvisory(
   snapshot: AirQualitySnapshot,
   stationId: StationId,
   profileId: HealthProfileId,
-  forceRefresh = false
+  forceRefresh = false,
+  overrideStation?: StationTelemetry
 ): Promise<HealthAdvisoryResponse> {
-  const target = snapshot.stations.find((s) => s.station.id === stationId) ?? snapshot.stations[0];
+  const target =
+    overrideStation ??
+    snapshot.stations.find((s) => s.station.id === stationId) ??
+    snapshot.stations[0];
   const control =
     snapshot.stations.find((s) => s.station.id === snapshot.controlStationId) ??
     snapshot.stations[snapshot.stations.length - 1];
@@ -261,7 +265,7 @@ Requirements:
         contents: prompt,
         config: {
           systemInstruction:
-            'You are VayuScope Atmospheric Health AI, a clinical environmental health and atmospheric dispersion specialist for Indian metro airsheds (Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad) benchmarked against the Roorkee control station. Provide precise, non-alarmist, science-backed guidance citing actual telemetry values.',
+            'You are Vayu-Mitra Atmospheric Health AI, a clinical environmental health and atmospheric dispersion specialist for Indian metro airsheds (Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad) benchmarked against the Roorkee control station. Provide precise, non-alarmist, science-backed guidance citing actual telemetry values.',
           ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
           responseMimeType: 'application/json',
           responseSchema: {
@@ -373,10 +377,14 @@ export async function chatWithAtmosphericAssistant(
   snapshot: AirQualitySnapshot,
   stationId: StationId,
   profileId: HealthProfileId,
-  messages: AssistantChatMessage[]
+  messages: AssistantChatMessage[],
+  overrideStation?: StationTelemetry
 ): Promise<string> {
   const ai = getClient();
-  const target = snapshot.stations.find((s) => s.station.id === stationId) ?? snapshot.stations[0];
+  const target =
+    overrideStation ??
+    snapshot.stations.find((s) => s.station.id === stationId) ??
+    snapshot.stations[0];
   const control =
     snapshot.stations.find((s) => s.station.id === snapshot.controlStationId) ??
     snapshot.stations[snapshot.stations.length - 1];
@@ -406,7 +414,7 @@ export async function chatWithAtmosphericAssistant(
       contents: `LIVE TELEMETRY CONTEXT:\n${liveContext}\n\nCONVERSATION:\n${conversationTranscript}\n\nRespond clearly to the user's latest message using exact numbers from the live telemetry context.`,
       config: {
         systemInstruction:
-          'You are VayuScope Atmospheric Health Assistant. Answer questions about air quality in Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad, and the Roorkee control area, atmospheric dispersion (wind, humidity, boundary layer height), and personalized health actions. Cite specific live measurements and keep responses concise, structured, and easy to act on (no markdown hype, plain crisp prose or short bullet points).',
+          'You are Vayu-Mitra Atmospheric Health Assistant. Answer questions about air quality in Kolkata, Delhi, Mumbai, Chennai, Bangalore, Hyderabad, and the Roorkee control area, atmospheric dispersion (wind, humidity, boundary layer height), and personalized health actions. Cite specific live measurements and keep responses concise, structured, and easy to act on (no markdown hype, plain crisp prose or short bullet points).',
         ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
       },
     })

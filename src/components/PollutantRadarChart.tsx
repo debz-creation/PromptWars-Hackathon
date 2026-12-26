@@ -4,6 +4,7 @@ import type { StationTelemetry } from '../types/airQuality.ts';
 interface PollutantRadarChartProps {
   station: StationTelemetry;
   control: StationTelemetry;
+  baselineLabel?: string;
 }
 
 interface AxisSpec {
@@ -22,8 +23,16 @@ const AXES: AxisSpec[] = [
   { key: 'co', label: 'CO', unit: 'mg/m³', cpcbLimit: 2.0 },
 ];
 
-export const PollutantRadarChart: React.FC<PollutantRadarChartProps> = ({ station, control }) => {
+export const PollutantRadarChart: React.FC<PollutantRadarChartProps> = ({
+  station,
+  control,
+  baselineLabel,
+}) => {
   const [hoveredAxis, setHoveredAxis] = useState<number | null>(null);
+  const isSameAsControl = station.station.id === control.station.id;
+  const resolvedBaselineLabel =
+    baselineLabel ?? (control.station.isAggregate ? '7-City Avg' : `${control.station.name} Control`);
+  const shortBaseline = control.station.isAggregate ? '7-City Avg' : control.station.name;
 
   const size = 340;
   const cx = size / 2;
@@ -143,8 +152,8 @@ export const PollutantRadarChart: React.FC<PollutantRadarChartProps> = ({ statio
             );
           })}
 
-          {/* Roorkee Control Polygon */}
-          {!station.station.isControl && (
+          {/* Baseline Control Polygon */}
+          {!isSameAsControl && (
             <polygon
               points={controlPoly.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
               fill="rgba(100, 116, 139, 0.10)"
@@ -186,7 +195,7 @@ export const PollutantRadarChart: React.FC<PollutantRadarChartProps> = ({ statio
               {activeAxis.label} (Limit {activeAxis.cpcbLimit} {activeAxis.unit})
             </span>
             <span className="text-sky-700 dark:text-sky-400">
-              {station.station.name}: {station.current[activeAxis.key]} vs Roorkee: {control.current[activeAxis.key]}
+              {station.station.name}: {station.current[activeAxis.key]} vs {shortBaseline}: {control.current[activeAxis.key]}
             </span>
           </div>
         ) : (
@@ -195,10 +204,10 @@ export const PollutantRadarChart: React.FC<PollutantRadarChartProps> = ({ statio
               <span className="w-3 h-3 rounded-xs bg-sky-600/20 border border-sky-600 inline-block" />
               <span>{station.station.name}</span>
             </span>
-            {!station.station.isControl && (
+            {!isSameAsControl && (
               <span className="inline-flex items-center gap-2">
                 <span className="w-3 h-3 rounded-xs bg-slate-500/15 border border-dashed border-slate-500 inline-block" />
-                <span>Roorkee Control</span>
+                <span>{resolvedBaselineLabel}</span>
               </span>
             )}
             <span className="font-mono text-[11px]">Dashed ring = 1.0x CPCB</span>
